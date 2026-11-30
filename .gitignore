@@ -17,3 +17,7 @@ target/
 # Avoid IntelliJ
 .idea/
 *.iml
+
+# Python add-on
+__pycache__/
+.venv/

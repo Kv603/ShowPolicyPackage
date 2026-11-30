@@ -14,6 +14,30 @@ lists all the available items to display.
 	
 • Log file (e.g. show_package-yyyy-mm-dd_HH-MM-ss.elg) - A log file containing debug information.
 
+## Export DNS and IP objects to CSV
+
+With Python 3.10 or later, run the following from the repository root. The archive can be processed on a workstation with access to the registries. No management server login is required.
+
+```sh
+python -m pip install -r scripts/requirements.txt
+python scripts/export_objects.py show_package.tar.gz --output-dir reports
+```
+
+Add `--resolve-dns` to query exact DNS names through the workstation's configured resolver. The output directory defaults to the current directory. Each run replaces the two reports. Both are UTF-8 CSVs with headers, including when a report has zero rows. The `package`, `domain`, `uid`, and `name` columns identify each source object. Objects used in multiple packages appear in each package.
+
+| Report | Contents |
+| --- | --- |
+| `fqdn_objects.csv` | Every `dns-domain` object, its normalized `dns_name`, its `match_mode` (exact, suffix, or unknown), `dns_status`, and `first_ip`. |
+| `ip_network_objects.csv` | One row per IPv4 or IPv6 address family on a `host` or `network` object. Includes the configured address, prefix length, object CIDR, reservation status, IANA assignment, queried IP, registration CIDRs, owner, ASN, and lookup status. |
+
+**DNS results.** The original Check Point name is preserved in `name`. With resolution enabled, the exporter removes Check Point's leading dot, queries the absolute name, and takes the first A answer, falling back to AAAA. It queries each distinct exact name once per run. `NXDOMAIN` indicates that the name does not exist. `NODATA` indicates that the resolver returned no address records. Timeouts and resolver errors have separate statuses. Suffix and unknown modes are marked as skipped. With resolution disabled, all DNS rows say `NOT_REQUESTED`.
+
+**Registration results.** A wholly non-public object has `reserved=yes`, an IANA designation such as `Private-Use` in `owner`, and `lookup_status=IANA_ONLY`. Public addresses and globally reachable special assignments are eligible for registry lookup. A subnet containing both public and reserved space has `reserved=mixed`. The exporter selects the lowest eligible IP in each object, shuffles the unique addresses, and queries them sequentially with bounded retries. The registry CIDRs, registrant, and ASN describe the address in `lookup_ip`. A large object can span other registrations. Multiple registry CIDRs are space-separated.
+
+`lookup_status` is `OK` for a complete registry response or `PARTIAL` when some fields were available. `RATE_LIMITED` and `ERROR` record unsuccessful lookups. Malformed address or mask fields produce an `INVALID_ADDRESS` row. Unavailable fields are empty. The exporter uses `ipwhois` for registry enrichment and can query the authoritative RDAP service when ASN discovery fails or the library declines an eligible special assignment.
+
+**IANA data.** The bundled prefix table is a snapshot retrieved on 2026-11-30. Within special-purpose space, the most specific designation wins. Only entries explicitly marked globally reachable are eligible, so conditional transition prefixes such as Teredo use their local designation. The table also covers multicast and IPv6 space reserved for future allocation. [IPv4 special-purpose registry](https://www.iana.org/assignments/iana-ipv4-special-registry/) · [IPv6 special-purpose registry](https://www.iana.org/assignments/iana-ipv6-special-registry/) · [IPv4 address space](https://www.iana.org/assignments/ipv4-address-space/) · [IPv6 address space](https://www.iana.org/assignments/ipv6-address-space/) · [IPv6 global unicast allocations](https://www.iana.org/assignments/ipv6-unicast-address-assignments/)
+
 ## Usage Syntax
 
 To use the tool you have to obtain `web_api_show_package-jar-with-dependencies.jar` artifact by downloading it from the **Releases** tab or by building it from the sources (see **Build Instructions** below).
