@@ -14,6 +14,19 @@ lists all the available items to display.
 	
 • Log file (e.g. show_package-yyyy-mm-dd_HH-MM-ss.elg) - A log file containing debug information.
 
+## List Access Control rules with Any in all three fields
+
+Run this offline Python 3.10+ parser against a Show Package archive to list rules where **source, destination, and destination port** each explicitly contain the Check Point `Any` object. Check Point stores the destination-port criterion in the rule's `service` field.
+
+```sh
+python scripts/list_any_access_rules.py show_package.tar.gz
+python scripts/list_any_access_rules.py show_package.tar.gz --output any_access_rules.csv
+```
+
+The first command prints UTF-8 CSV to standard output. The second writes it to a file. Each matching row identifies the package, domain, layer, rule number, UID, name, enabled state, and action. The parser follows inline layers and lists shared rules once for each package that uses them.
+
+A rule with `Any / Any / HTTPS` is omitted because only two fields contain `Any`. A disabled cleanup rule with `Any / Any / Any` is included with its actual action and enabled state. A negated field that contains `Any` is shown as `NOT Any`. A header-only report means the exported Access Control layers contained no matches.
+
 ## Export DNS domains, IP objects, and application-site URLs to CSV
 
 With Python 3.10 or later, run the following from the repository root. The archive can be processed on a workstation with access to the registries. No management server login is required.

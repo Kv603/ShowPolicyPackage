@@ -1,4 +1,4 @@
-"""Read package object dictionaries from a Show Package export."""
+"""Read package object dictionaries and access rules from a Show Package export."""
 
 import gzip
 import hashlib
@@ -6,7 +6,8 @@ import json
 import re
 import tarfile
 import zlib
-from collections import defaultdict
+from collections import defaultdict, deque
+from contextlib import contextmanager
 
 
 class ArchiveError(ValueError):
@@ -100,8 +101,8 @@ def _package_dictionaries(index, members):
     return selections
 
 
-def iter_package_objects(archive_path):
-    """Yield (original package name, object dict), inheriting a missing domain from the index."""
+@contextmanager
+def _open_package(archive_path):
     try:
         with gzip.open(archive_path, "rb") as compressed, tarfile.open(
             fileobj=compressed, mode="r:"
@@ -109,7 +110,7 @@ def iter_package_objects(archive_path):
             members = defaultdict(list)
             for member in archive:
                 name = member.name.removeprefix("./")
-                if "/" not in name and "\\" not in name and name.endswith(".json"):
+                if "/" not in name and "\\" not in name and name.endswith((".json", ".html")):
                     members[name].append(member)
             # Reading through the gzip trailer verifies the CRC even when all
             # selected members precede damage elsewhere in the archive.
@@ -118,21 +119,159 @@ def iter_package_objects(archive_path):
 
             index_member = _find_member(members, {"index.json"}, "package index")
             index = _read_json(archive, index_member)
-            selections = _package_dictionaries(index, members)
-            domain = index.get("domain")
-            if isinstance(domain, str) and domain:
-                domain = {"name": domain}
-            # Tar member offsets avoid a gzip rewind for every policy package.
-            for member in sorted(selections, key=lambda entry: entry.offset_data):
-                objects = _read_json(archive, member)
-                if not isinstance(objects, list):
-                    raise ArchiveError(f"{member.name!r} must contain an array of objects")
-                for position, obj in enumerate(objects, start=1):
-                    if not isinstance(obj, dict):
-                        raise ArchiveError(f"Entry {position} in {member.name!r} is not an object")
-                    if obj.get("domain") is None and isinstance(domain, dict):
-                        obj["domain"] = domain
-                    yield selections[member], obj
-                del objects
+            yield archive, members, index, _package_dictionaries(index, members)
     except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
         raise ArchiveError(f"Cannot read archive {str(archive_path)!r}: {exc}") from exc
+
+
+def _object_entries(records, member):
+    if not isinstance(records, list):
+        raise ArchiveError(f"{member.name!r} must contain an array of objects")
+    for position, obj in enumerate(records, start=1):
+        if not isinstance(obj, dict):
+            raise ArchiveError(f"Entry {position} in {member.name!r} is not an object")
+        yield obj
+
+
+def iter_package_objects(archive_path):
+    """Yield (original package name, object dict), inheriting a missing domain from the index."""
+    with _open_package(archive_path) as (archive, members, index, selections):
+        domain = index.get("domain")
+        if isinstance(domain, str) and domain:
+            domain = {"name": domain}
+        # Tar member offsets avoid a gzip rewind for every policy package.
+        for member in sorted(selections, key=lambda entry: entry.offset_data):
+            for obj in _object_entries(_read_json(archive, member), member):
+                if obj.get("domain") is None and isinstance(domain, dict):
+                    obj["domain"] = domain
+                yield selections[member], obj
+
+
+def _layer_domain(value):
+    if isinstance(value, dict):
+        value = value.get("name")
+    if not isinstance(value, str):
+        return ""
+    return "Management server" if value.casefold() == "smc user" else value
+
+
+def _layer_filename(layer, domain):
+    filename = layer.get("htmlFileName")
+    if filename is None and isinstance(layer.get("name"), str) and domain:
+        filename = _sanitized_stem(layer["name"] + "-" + domain) + ".html"
+    if (not isinstance(filename, str) or not filename.endswith(".html")
+            or "/" in filename or "\\" in filename):
+        raise ArchiveError(f"Cannot determine access layer file for {layer.get('uid') or layer.get('name')!r}")
+    return filename
+
+
+_HEADER_LINE = re.compile(rb"^\s*var\s+(rulebase|failed_creating_layer|inline_layer_uid_to_file_name|data)\s*=\s*")
+
+
+def _layer_header(archive, members, filename):
+    # HtmlUtils writes one declaration per line before the rule data. Read only
+    # those JSON literals. Skip the potentially large UID table in bounded chunks.
+    details, links = {}, {}
+    if filename not in members:
+        return details, links
+    member = _find_member(members, {filename}, "access layer HTML")
+    with archive.extractfile(member) as stream:
+        while prefix := stream.readline(512):
+            match = _HEADER_LINE.match(prefix)
+            if not match:
+                while prefix and not prefix.endswith(b"\n"):
+                    prefix = stream.readline(65536)
+                continue
+            key = match[1]
+            if key == b"data":
+                break
+            line = prefix if prefix.endswith(b"\n") else prefix + stream.readline()
+            try:
+                value = json.loads(line[match.end():].strip().removesuffix(b";"))
+            except (ValueError, RecursionError) as exc:
+                # The exporter hand-formats the display labels in rulebase;
+                # names containing quotes may make these optional labels invalid.
+                if key == b"rulebase":
+                    continue
+                raise ArchiveError(f"Invalid {key.decode()} in {filename!r}: {exc}") from exc
+            if key == b"failed_creating_layer":
+                if value is not False:
+                    raise ArchiveError(f"Exporter reported a failed access layer in {filename!r}")
+            elif key == b"inline_layer_uid_to_file_name":
+                if not isinstance(value, dict):
+                    raise ArchiveError(f"Invalid inline layer file map in {filename!r}")
+                links = value
+            elif isinstance(value, dict):
+                details = value
+    return details, links
+
+
+def _rule_entries(records, member):
+    for obj in _object_entries(records, member):
+        kind = obj.get("type")
+        if kind == "access-section" and "rulebase" in obj:
+            yield from _rule_entries(obj["rulebase"], member)
+        elif kind in ("access-rule", "place-holder"):
+            yield obj
+
+
+def _package_access_rules(archive, members, package, index_domain, objects):
+    # Include a shared layer once per package, even if several rules point to it.
+    package_name = package["packageName"]
+    pending = deque()
+    queued_uids = set()
+    seen_files = {}
+    for layer in package["accessLayers"]:
+        if not isinstance(layer, dict):
+            raise ArchiveError(f"Invalid access layer in package {package_name!r}")
+        uid = layer.get("uid")
+        if isinstance(uid, str):
+            queued_uids.add(uid)
+        pending.append((layer, index_domain))
+
+    while pending:
+        layer, parent_domain = pending.popleft()
+        domain = _layer_domain(layer.get("domain")) or parent_domain
+        filename = _layer_filename(layer, domain)
+        uid = layer.get("uid")
+        if filename in seen_files:
+            if uid and seen_files[filename] and uid != seen_files[filename]:
+                raise ArchiveError(f"Access layers in package {package_name!r} share file {filename!r}")
+            continue
+        seen_files[filename] = uid
+        details, links = _layer_header(archive, members, filename)
+        name = layer.get("name") or details.get("layer") or uid or filename[:-5]
+        domain = _layer_domain(layer.get("domain")) or _layer_domain(details.get("domain")) or parent_domain
+        member = _find_member(members, {filename[:-5] + ".json"}, f"access layer {name!r} in {package_name!r}")
+        for rule in _rule_entries(_read_json(archive, member), member):
+            child = rule.get("inline-layer")
+            if child is not None:
+                reference = child if isinstance(child, dict) else {"uid": child}
+                child_uid = reference.get("uid")
+                if not isinstance(child_uid, str) or not child_uid:
+                    raise ArchiveError(f"Invalid inline layer reference in {member.name!r}")
+                if child_uid not in queued_uids:
+                    child_layer = {**objects.get(child_uid, {}), **reference}
+                    if child_uid in links:
+                        child_layer["htmlFileName"] = links[child_uid]
+                    pending.append((child_layer, domain))
+                    queued_uids.add(child_uid)
+            if rule.get("type") == "access-rule":
+                yield package_name, name, domain, rule, objects
+
+
+def iter_access_rules(archive_path):
+    """Yield (package, layer, domain, rule, objects by UID) for every reachable access rule."""
+    with _open_package(archive_path) as (archive, members, index, selections):
+        dictionaries = {name: member for member, name in selections.items()}
+        domain = _layer_domain(index.get("domain"))
+        for package in index["policyPackages"]:
+            layers = package.get("accessLayers", [])
+            if not isinstance(layers, list):
+                raise ArchiveError(f"Invalid accessLayers in package {package['packageName']!r}")
+            if layers:
+                member = dictionaries[package["packageName"]]
+                objects = {obj["uid"]: obj for obj in _object_entries(_read_json(archive, member), member)
+                           if isinstance(obj.get("uid"), str)}
+                yield from _package_access_rules(archive, members, package, domain, objects)
+                del objects
