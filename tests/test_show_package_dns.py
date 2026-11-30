@@ -7,11 +7,15 @@ import dns.message
 import dns.rcode
 import dns.resolver
 
-from scripts.show_package_dns import DNS_FIELDS, build_dns_row, enrich_dns
+from scripts.show_package_dns import DNS_FIELDS, build_dns_row, enrich_dns, normalize_hostname
 
 
 def domain(name, flag=False):
     return build_dns_row({"type": "dns-domain", "name": name, "is-sub-domain": flag})
+
+
+def url_entry(hostname, status="NOT_REQUESTED", comment=""):
+    return {"hostname": hostname, "dns_status": status, "first_ip": "", "comment": comment}
 
 
 class DnsReportTests(unittest.TestCase):
@@ -21,10 +25,20 @@ class DnsReportTests(unittest.TestCase):
         self.assertEqual(tuple(exact), DNS_FIELDS)
         self.assertEqual(exact["dns_name"], "xn--bcher-kva.example")
         self.assertEqual(exact["match_mode"], "exact")
+        self.assertEqual(exact["comment"], "")
         self.assertEqual(domain(".example.com", True)["match_mode"], "suffix")
         for obj in ({"is-sub-domain": "false"}, {}):
             row = build_dns_row({"type": "dns-domain", "name": ".example.com", **obj})
             self.assertEqual(row["match_mode"], "unknown")
+
+    def test_only_domain_objects_strip_the_leading_dot(self):
+        self.assertEqual(normalize_hostname("Host.Example."), "host.example")
+        self.assertEqual(normalize_hostname(".host.example"), "")
+        self.assertEqual(domain(".host.example")["dns_name"], "host.example")
+        bad = domain("..host.example")
+        self.assertEqual(bad["dns_name"], "")
+        self.assertIn("valid DNS name", bad["comment"])
+        self.assertEqual(bad["dns_status"], "NOT_REQUESTED")
 
     @patch("dns.resolver.Resolver")
     def test_unicode_and_underscore_owner_names_reach_dns_unchanged(self, factory):
@@ -72,6 +86,36 @@ class DnsReportTests(unittest.TestCase):
             call("www.example.", "A", search=False, lifetime=5.0),
             call("v6.example.", "A", search=False, lifetime=5.0),
             call("v6.example.", "AAAA", search=False, lifetime=5.0),
+        ])
+        factory.assert_called_once_with()
+
+    @patch("dns.resolver.Resolver")
+    def test_deduplicates_across_both_reports_and_preserves_url_diagnostics(self, factory):
+        factory.return_value.resolve.side_effect = [
+            dns.resolver.NoAnswer(),
+            [SimpleNamespace(address="2001:db8::24")],
+            dns.resolver.NXDOMAIN(),
+        ]
+        domains = [domain(".HOST.example."), domain(".absent.example")]
+        urls = [url_entry("host.example"), url_entry("absent.example"), url_entry("host.example")]
+        skipped = [url_entry("", "INVALID_URL", "Missing host"),
+                   url_entry("", "SKIPPED_PATTERN", "Multiple possible hosts"),
+                   url_entry("192.0.2.3", "IP_LITERAL")]
+        original_skipped = [row.copy() for row in skipped]
+
+        enrich_dns(domains, False, urls + skipped)
+        factory.assert_not_called()
+        self.assertTrue(all(row["dns_status"] == "NOT_REQUESTED" for row in domains + urls))
+        self.assertEqual(skipped, original_skipped)
+        enrich_dns(domains, True, urls + skipped)
+        self.assertEqual(skipped, original_skipped)
+        self.assertEqual([row["first_ip"] for row in urls], ["2001:db8::24", "", "2001:db8::24"])
+        self.assertEqual([row["dns_status"] for row in domains + urls],
+                         ["OK", "NXDOMAIN", "OK", "NXDOMAIN", "OK"])
+        self.assertEqual(factory.return_value.resolve.call_args_list, [
+            call("host.example.", "A", search=False, lifetime=5.0),
+            call("host.example.", "AAAA", search=False, lifetime=5.0),
+            call("absent.example.", "A", search=False, lifetime=5.0),
         ])
         factory.assert_called_once_with()
 

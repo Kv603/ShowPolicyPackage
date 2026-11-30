@@ -1,17 +1,17 @@
-"""Extract Check Point DNS domain objects and optionally resolve exact names."""
+"""Extract DNS domain objects and resolve hostnames shared by the CSV reports."""
 
 import re
 
 
-DNS_FIELDS = ("dns_name", "match_mode", "dns_status", "first_ip")
+DNS_FIELDS = ("dns_name", "match_mode", "dns_status", "first_ip", "comment")
 _DNS_LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")
 
 
-def _dns_name(name):
+def normalize_hostname(name):
+    """Return the lowercase DNS name without its optional root dot, or an empty string."""
     if not isinstance(name, str):
         return ""
-    # Check Point prefixes both exact and suffix domain names with a dot.
-    name = name.removeprefix(".").removesuffix(".")
+    name = name.removesuffix(".")
     labels = name.split(".")
     if not name.isascii():
         try:
@@ -44,11 +44,17 @@ def build_dns_row(obj):
         mode = "suffix"
     else:
         mode = "unknown"
+    name = obj.get("name")
+    # A Check Point domain object may start with a dot in either matching mode.
+    if isinstance(name, str):
+        name = name.removeprefix(".")
+    dns_name = normalize_hostname(name)
     return {
-        "dns_name": _dns_name(obj.get("name")),
+        "dns_name": dns_name,
         "match_mode": mode,
         "dns_status": "NOT_REQUESTED",
         "first_ip": "",
+        "comment": "" if dns_name else "Object name is missing or is not a valid DNS name.",
     }
 
 
@@ -90,8 +96,8 @@ def _resolve_name(resolver, name):
     return aaaa_result
 
 
-def enrich_dns(rows, resolve_dns):
-    """Resolve each distinct eligible name once and update its report rows."""
+def enrich_dns(rows, resolve_dns, url_rows=()):
+    """Resolve each distinct eligible hostname once across domain and URL rows."""
     pending = {}
     for row in rows:
         row["first_ip"] = ""
@@ -105,6 +111,11 @@ def enrich_dns(rows, resolve_dns):
             row["dns_status"] = "INVALID_NAME"
         else:
             pending.setdefault(row["dns_name"], []).append(row)
+
+    if resolve_dns:
+        for row in url_rows:
+            if row["dns_status"] == "NOT_REQUESTED":
+                pending.setdefault(row["hostname"], []).append(row)
 
     if not pending:
         return

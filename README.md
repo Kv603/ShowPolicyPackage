@@ -14,7 +14,7 @@ lists all the available items to display.
 	
 • Log file (e.g. show_package-yyyy-mm-dd_HH-MM-ss.elg) - A log file containing debug information.
 
-## Export DNS and IP objects to CSV
+## Export DNS domains, IP objects, and application-site URLs to CSV
 
 With Python 3.10 or later, run the following from the repository root. The archive can be processed on a workstation with access to the registries. No management server login is required.
 
@@ -23,16 +23,25 @@ python -m pip install -r scripts/requirements.txt
 python scripts/export_objects.py show_package.tar.gz --output-dir reports
 ```
 
-Add `--resolve-dns` to query exact DNS names through the workstation's configured resolver. The output directory defaults to the current directory. Each run replaces the two reports. Both are UTF-8 CSVs with headers, including when a report has zero rows. The `package`, `domain`, `uid`, and `name` columns identify each source object. Objects used in multiple packages appear in each package.
+Add `--resolve-dns` to query exact DNS names and application-site hostnames through the workstation's configured resolver. The output directory defaults to the current directory. Each run writes three UTF-8 CSVs with headers, including empty reports. Every row identifies its source by `package`, `domain`, `uid`, `name`, and `object_type`. Objects used in multiple packages appear in each package. The exporter validates values on every run and writes findings in `comment`.
 
 | Report | Contents |
 | --- | --- |
 | `fqdn_objects.csv` | Every `dns-domain` object, its normalized `dns_name`, its `match_mode` (exact, suffix, or unknown), `dns_status`, and `first_ip`. |
-| `ip_network_objects.csv` | One row per IPv4 or IPv6 address family on a `host` or `network` object. Includes the configured address, prefix length, object CIDR, reservation status, IANA assignment, queried IP, registration CIDRs, owner, ASN, and lookup status. |
+| `ip_network_objects.csv` | Hosts, networks, and address ranges by address family. Includes the configured address or inclusive `range_first` and `range_last`, reservation status, and registry details. Networks include the prefix length and object CIDR. |
+| `application_site_urls.csv` | One row per `url-list` entry, in source order, including duplicates. Shows the original `url_value`, one-based `url_index`, the object's regex flag, extracted `hostname`, `dns_status`, and `first_ip`. |
 
-**DNS results.** The original Check Point name is preserved in `name`. With resolution enabled, the exporter removes Check Point's leading dot, queries the absolute name, and takes the first A answer, falling back to AAAA. It queries each distinct exact name once per run. `NXDOMAIN` indicates that the name does not exist. `NODATA` indicates that the resolver returned no address records. Timeouts and resolver errors have separate statuses. Suffix and unknown modes are marked as skipped. With resolution disabled, all DNS rows say `NOT_REQUESTED`.
+**IP name checks.** A name containing an unambiguous IP address, range, or CIDR is compared with that object's configured fields. A mismatch comment identifies the field and gives the expected and configured values. Matching values and descriptive names have a blank comment when the configuration is valid.
 
-**Registration results.** A wholly non-public object has `reserved=yes`, an IANA designation such as `Private-Use` in `owner`, and `lookup_status=IANA_ONLY`. Public addresses and globally reachable special assignments are eligible for registry lookup. A subnet containing both public and reserved space has `reserved=mixed`. The exporter selects the lowest eligible IP in each object, shuffles the unique addresses, and queries them sequentially with bounded retries. The registry CIDRs, registrant, and ASN describe the address in `lookup_ip`. A large object can span other registrations. Multiple registry CIDRs are space-separated.
+- A host named `Printer-10.11.12.130` is checked against `ipv4-address`.
+- A range named `Tweety-10.11.12.128-131` implies `10.11.12.128` through `10.11.12.131`, inclusive. A configured last address of `10.11.12.132` stays in the CSV and is flagged in the comment.
+- A network named `Tender-192.168.252.0/25` should have `subnet4=192.168.252.0`. Either `mask-length4=25` or `subnet-mask=255.255.255.128` is sufficient. If both are present, both are checked. A configured subnet of `192.168.252.1` is flagged even though masking it yields the named network.
+
+**Application-site URLs.** For a list entry such as `\/api.wise-sandbox\.com` or `https://api.wise-sandbox.com:8443/v1`, the DNS query uses only `api.wise-sandbox.com`. A path pattern on an otherwise literal host can still be resolved. Wildcards and alternatives in the host produce `SKIPPED_PATTERN`. An IP literal produces `IP_LITERAL`. Malformed entries retain their position and a diagnostic. An empty or absent list contributes zero rows.
+
+**DNS results.** With resolution enabled, the exporter queries the absolute hostname and takes the first A answer, falling back to AAAA. For DNS domain objects it removes Check Point's leading dot. Both reports share lookup results for repeated hostnames. `NXDOMAIN` indicates that the name does not exist. `NODATA` indicates that the resolver returned no address records. Timeouts and resolver errors have separate statuses. Suffix and unknown DNS match modes are marked as skipped. With resolution disabled, eligible names say `NOT_REQUESTED`.
+
+**Registration results.** A wholly non-public object has `reserved=yes`, an IANA designation such as `Private-Use` in `owner`, and `lookup_status=IANA_ONLY`. Public addresses and globally reachable special assignments are eligible for registry lookup. A subnet or range containing both public and reserved space has `reserved=mixed`. The exporter selects the lowest eligible IP in the configured subnet or range, shuffles the unique addresses, and queries them sequentially with bounded retries. The registry CIDRs, registrant, and ASN describe the address in `lookup_ip`. A large object can span other registrations. Multiple registry CIDRs are space-separated.
 
 `lookup_status` is `OK` for a complete registry response or `PARTIAL` when some fields were available. `RATE_LIMITED` and `ERROR` record unsuccessful lookups. Malformed address or mask fields produce an `INVALID_ADDRESS` row. Unavailable fields are empty. The exporter uses `ipwhois` for registry enrichment and can query the authoritative RDAP service when ASN discovery fails or the library declines an eligible special assignment.
 

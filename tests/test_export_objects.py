@@ -1,22 +1,33 @@
 import csv
 import io
 import json
+import runpy
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import call, patch
+
+import dns.resolver
 
 
 EXPORTER = Path(__file__).resolve().parents[1] / "scripts" / "export_objects.py"
 DNS_REPORT = "fqdn_objects.csv"
 IP_REPORT = "ip_network_objects.csv"
-COMMON = ["package", "domain", "uid", "name"]
-DNS_HEADERS = COMMON + ["dns_name", "match_mode", "dns_status", "first_ip"]
+URL_REPORT = "application_site_urls.csv"
+COMMON = ["package", "domain", "uid", "name", "object_type"]
+DNS_HEADERS = COMMON + ["dns_name", "match_mode", "dns_status", "first_ip", "comment"]
 IP_HEADERS = COMMON + [
-    "object_type", "address", "prefix_length", "object_cidr", "reserved",
+    "address", "prefix_length", "object_cidr", "reserved",
     "iana_assignment", "lookup_ip", "registry_cidrs", "owner", "asn", "lookup_status",
+    "range_first", "range_last", "comment",
+]
+URL_HEADERS = COMMON + [
+    "url_index", "url_value", "urls_defined_as_regular_expression", "hostname",
+    "dns_status", "first_ip", "comment",
 ]
 
 
@@ -63,7 +74,7 @@ class ExportObjectsCLITests(unittest.TestCase):
             self.assertNotIn(None, row.values())
         return rows
 
-    def test_two_reports_preserve_provenance_and_csv_text(self):
+    def test_reports_preserve_provenance_and_csv_text(self):
         label = 'Serveur "été",\n備用'
         fqdn = {"uid": "domain-1", "name": ".Mail.Example.test", "type": "dns-domain", "is-sub-domain": False}
         host = {
@@ -74,7 +85,9 @@ class ExportObjectsCLITests(unittest.TestCase):
             "uid": "net-1", "name": "Private subnet", "type": "network",
             "subnet4": "10.20.30.0", "subnet-mask": "255.255.255.0",
         }
-        self.write_export({"Sales EU": [host, fqdn], "Audit": [fqdn, network]})
+        site = {"uid": "site-1", "name": label, "type": "application-site",
+                "url-list": [r"\/api.wise-sandbox\.com", 'bad,\n"entry"']}
+        self.write_export({"Sales EU": [host, fqdn, site], "Audit": [fqdn, network, site]})
         result = self.export()
         self.assertEqual(result.returncode, 0, result.stderr)
         dns = self.read_report(self.root / DNS_REPORT, DNS_HEADERS)
@@ -103,11 +116,22 @@ class ExportObjectsCLITests(unittest.TestCase):
             for field in ("lookup_ip", "registry_cidrs", "asn"):
                 self.assertEqual(row[field], "")
 
+        self.assertTrue(all(row["object_type"] == "dns-domain" for row in dns))
+        urls = self.read_report(self.root / URL_REPORT, URL_HEADERS)
+        self.assertEqual(len(urls), 4)
+        for package in ("Sales EU", "Audit"):
+            first, second = [r for r in urls if r["package"] == package]
+            self.assertEqual((first["object_type"], first["uid"], first["domain"], first["name"]),
+                             ("application-site", "site-1", "München", label))
+            self.assertEqual((first["url_index"], first["url_value"], first["hostname"], first["dns_status"]),
+                             ("1", site["url-list"][0], "api.wise-sandbox.com", "NOT_REQUESTED"))
+            self.assertEqual((second["url_index"], second["url_value"], second["dns_status"]),
+                             ("2", site["url-list"][1], "INVALID_URL"))
+            self.assertTrue(second["comment"])
         second = self.root / "second"
-        second.mkdir()
         result = self.export("--output-dir", second)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for filename in (DNS_REPORT, IP_REPORT):
+        for filename in (DNS_REPORT, IP_REPORT, URL_REPORT):
             self.assertEqual((self.root / filename).read_bytes(), (second / filename).read_bytes())
 
     def test_no_matching_objects_writes_only_headers(self):
@@ -116,6 +140,7 @@ class ExportObjectsCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_report(self.root / DNS_REPORT, DNS_HEADERS), [])
         self.assertEqual(self.read_report(self.root / IP_REPORT, IP_HEADERS), [])
+        self.assertEqual(self.read_report(self.root / URL_REPORT, URL_HEADERS), [])
 
     def test_resolve_dns_for_suffix_object(self):
         self.write_export({"Sales EU": [{
@@ -127,11 +152,11 @@ class ExportObjectsCLITests(unittest.TestCase):
         self.assertEqual((row["match_mode"], row["dns_status"], row["first_ip"]),
                          ("suffix", "SKIPPED_SUFFIX", ""))
 
-    def test_invalid_later_dictionary_preserves_both_outputs(self):
+    def test_invalid_later_dictionary_preserves_all_outputs(self):
         self.write_export({"Good": [], "Broken": b"{"})
         for preexisting in (False, True):
             with self.subTest(preexisting=preexisting):
-                outputs = [self.root / filename for filename in (DNS_REPORT, IP_REPORT)]
+                outputs = [self.root / filename for filename in (DNS_REPORT, IP_REPORT, URL_REPORT)]
                 if preexisting:
                     for path in outputs:
                         path.write_bytes(path.name.encode())
@@ -153,3 +178,70 @@ class ExportObjectsCLITests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(dns_path.read_bytes(), b"previous DNS report")
         self.assertFalse((self.root / ".show-package-csv-stage").exists())
+
+    def test_unwritable_url_report_rolls_back_replaced_and_new_reports(self):
+        self.write_export({"Good": []})
+        dns_path = self.root / DNS_REPORT
+        ip_path = self.root / IP_REPORT
+        dns_path.write_bytes(b"previous DNS")
+        (self.root / URL_REPORT).mkdir()
+        for existing_ip in (False, True):
+            with self.subTest(existing_ip=existing_ip):
+                if existing_ip:
+                    ip_path.write_bytes(b"previous IPs")
+                result = self.export()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(dns_path.read_bytes(), b"previous DNS")
+                if existing_ip:
+                    self.assertEqual(ip_path.read_bytes(), b"previous IPs")
+                else:
+                    self.assertFalse(ip_path.exists())
+                self.assertFalse((self.root / ".show-package-csv-stage").exists())
+
+    def test_range_and_network_comments_survive_export(self):
+        self.write_export({"Sales EU": [
+            {"type": "address-range", "name": "Tweety-10.11.12.128-131",
+             "ipv4-address-first": "10.11.12.128", "ipv4-address-last": "10.11.12.132"},
+            {"type": "network", "name": "Tender-192.168.252.0/25",
+             "subnet4": "192.168.252.1", "mask-length4": 25},
+        ]})
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        span, subnet = self.read_report(self.root / IP_REPORT, IP_HEADERS)
+        self.assertEqual((span["object_type"], span["range_first"], span["range_last"], span["lookup_ip"]),
+                         ("address-range", "10.11.12.128", "10.11.12.132", ""))
+        for token in ("ipv4-address-last", "10.11.12.131", "10.11.12.132"):
+            self.assertIn(token, span["comment"])
+        self.assertEqual(subnet["object_cidr"], "192.168.252.0/25")
+        for token in ("subnet4", "192.168.252.0", "192.168.252.1"):
+            self.assertIn(token, subnet["comment"])
+
+    def test_escaped_archive_url_shares_exact_dns_query_with_domain_report(self):
+        entry = r"\/api.wise-sandbox\.com"
+        self.write_export({"Apps": [
+            {"type": "dns-domain", "name": ".API.Wise-Sandbox.com", "is-sub-domain": False},
+            {"type": "application-site", "name": "Wise", "url-list": [
+                entry, entry, r"\/missing\.example", "*.example.com", "https://192.0.2.1/path",
+            ], "urls-defined-as-regular-expression": True},
+        ]})
+        with patch.object(sys, "path", [str(EXPORTER.parent), *sys.path]):
+            export = runpy.run_path(str(EXPORTER))["export"]
+        with patch("dns.resolver.Resolver") as resolver:
+            resolve = resolver.return_value.resolve
+            resolve.side_effect = [
+                dns.resolver.NoAnswer(), [SimpleNamespace(address="2001:db8::5")], dns.resolver.NXDOMAIN(),
+            ]
+            self.assertEqual(export(self.archive, self.root, resolve_dns=True), (1, 0, 5))
+            self.assertEqual(resolve.call_args_list, [
+                call("api.wise-sandbox.com.", "A", search=False, lifetime=5.0),
+                call("api.wise-sandbox.com.", "AAAA", search=False, lifetime=5.0),
+                call("missing.example.", "A", search=False, lifetime=5.0),
+            ])
+        [domain] = self.read_report(self.root / DNS_REPORT, DNS_HEADERS)
+        urls = self.read_report(self.root / URL_REPORT, URL_HEADERS)
+        self.assertEqual(domain["first_ip"], "2001:db8::5")
+        self.assertEqual([r["dns_status"] for r in urls],
+                         ["OK", "OK", "NXDOMAIN", "SKIPPED_PATTERN", "IP_LITERAL"])
+        for row in urls[:2]:
+            self.assertEqual((row["url_value"], row["hostname"], row["first_ip"]),
+                             (entry, "api.wise-sandbox.com", domain["first_ip"]))
