@@ -5,6 +5,7 @@ import math
 import re
 import struct
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -12,7 +13,9 @@ import xlwt
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles.numbers import BUILTIN_FORMATS
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.datetime import to_excel
 from openpyxl.xml.constants import XLSM
 
 
@@ -77,18 +80,23 @@ class _BiffStrings(xlwt.BIFFRecords.SharedStringTable):
 class _BinaryWriter:
     max_rows = 65536
 
-    def __init__(self):
+    def __init__(self, date_columns):
+        self.date_columns = date_columns
         self.book = xlwt.Workbook(encoding="utf-8")
         self.book._Workbook__sst = _BiffStrings(self.book.encoding)
         self.header = xlwt.easyxf("font: bold on, colour white; pattern: pattern solid, fore_colour dark_blue;")
         self.body = xlwt.easyxf("align: vert top, wrap on;")
+        # xlwt registers Excel's built-in date/time format 22 with this casing.
+        self.date_style = xlwt.easyxf("align: vert top;", num_format_str="M/D/YY h:mm")
 
     def sheet(self, title, columns):
         sheet = self.book.add_sheet(title)
         sheet.panes_frozen = True
         sheet.horz_split_pos = 1
-        for col, (_, width) in enumerate(columns):
+        for col, (label, width) in enumerate(columns):
             sheet.col(col).width = 256 * width
+            if label in self.date_columns:
+                sheet.col(col).set_style(self.date_style)
         return sheet
 
     def append(self, sheet, row, values, height):
@@ -96,7 +104,10 @@ class _BinaryWriter:
             sheet.row(row).height = int(height * 20)
             sheet.row(row).height_mismatch = True
         for col, value in enumerate(values):
-            if value is not None:
+            if isinstance(value, datetime):
+                # xlwt's datetime converter drops fractional seconds.
+                sheet.write(row, col, to_excel(value), self.date_style)
+            elif value is not None:
                 sheet.write(row, col, value, self.header if row == 0 else self.body)
 
 
@@ -108,7 +119,8 @@ class _MacroEnabledWorkbook(Workbook):
 class _XmlWriter:
     max_rows = 1048576
 
-    def __init__(self):
+    def __init__(self, date_columns):
+        self.date_columns = date_columns
         self.book = _MacroEnabledWorkbook(write_only=True)
         self.header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
         self.fill = PatternFill("solid", fgColor="17365D")
@@ -117,8 +129,11 @@ class _XmlWriter:
     def sheet(self, title, columns):
         sheet = self.book.create_sheet(title)
         sheet.freeze_panes = "A2"
-        for col, (_, width) in enumerate(columns, 1):
-            sheet.column_dimensions[get_column_letter(col)].width = width
+        for col, (label, width) in enumerate(columns, 1):
+            dimension = sheet.column_dimensions[get_column_letter(col)]
+            dimension.width = width
+            if label in self.date_columns:
+                dimension.number_format = BUILTIN_FORMATS[22]
         return sheet
 
     def append(self, sheet, row, values, height):
@@ -132,6 +147,8 @@ class _XmlWriter:
             cell = WriteOnlyCell(sheet, value=value)
             if isinstance(value, str):
                 cell.data_type = "s"  # Preserve leading "=" and Excel error strings as text.
+            elif isinstance(value, datetime):
+                cell.number_format = BUILTIN_FORMATS[22]
             if row == 0:
                 cell.font, cell.fill = self.header, self.fill
             else:
@@ -188,8 +205,8 @@ class RuleWorkbook:
 
 
 @contextmanager
-def workbook_output(output, xlsm, columns):
-    writer = _XmlWriter() if xlsm else _BinaryWriter()
+def workbook_output(output, xlsm, columns, *, date_columns=()):
+    writer = _XmlWriter(date_columns) if xlsm else _BinaryWriter(date_columns)
     with NamedTemporaryFile(dir=output.parent, suffix=output.suffix, delete=False) as stream:
         temporary = Path(stream.name)
     try:

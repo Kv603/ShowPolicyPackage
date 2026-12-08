@@ -3,6 +3,7 @@
 import json
 import re
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 
 
 # Column title, source field, display width. Context fields come from the layer.
@@ -25,6 +26,7 @@ FIELDS = (
     ("Modified by", "meta-info.last-modifier", 20), ("Modified", "meta-info.last-modify-time.iso-8601", 27),
 )
 COLUMNS = (*CONTEXT, *((title, width) for title, _, width in FIELDS), ("Additional fields", 50))
+DATE_COLUMNS = frozenset(title for title, path, _ in FIELDS if path.endswith(".iso-8601"))
 REFERENCE_FIELDS = {"source", "destination", "service", "action", "domain", "content", "vpn",
                     "time", "install-on", "inline-layer", "service-resource", "tags", "track.type"}
 NEGATABLE = {"source", "destination", "service", "content"}
@@ -33,6 +35,45 @@ UUID = re.compile(r"[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}", re.I | re.ASCII)
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(", ", ": "))
+
+
+def _utc_timestamp(stamp, path, warn):
+    """Return a timezone-free UTC datetime for Excel; Check Point POSIX times are milliseconds."""
+    if isinstance(stamp, dict):
+        millis = stamp.get("posix")
+        if millis is not None:
+            try:
+                if isinstance(millis, str):
+                    millis = int(millis)
+                if type(millis) not in (int, float):
+                    raise ValueError
+                utc = datetime(1970, 1, 1) + timedelta(milliseconds=millis)
+                if utc.year >= 1900:
+                    return utc
+            except (ValueError, OverflowError):
+                pass
+            if warn:
+                warn(f"{path}.posix: invalid Excel timestamp; trying iso-8601")
+        stamp = stamp.get("iso-8601")
+    if stamp is None or stamp == "":
+        return None
+    if isinstance(stamp, str):
+        try:
+            # Python 3.10 expects colon-separated offsets and does not accept Z.
+            iso = stamp.strip()
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            iso = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", iso)
+            utc = datetime.fromisoformat(iso)
+            if utc.tzinfo is not None:
+                utc = utc.astimezone(timezone.utc).replace(tzinfo=None)
+            if utc.year >= 1900:
+                return utc
+        except (ValueError, OverflowError):
+            pass
+    if warn:
+        warn(f"{path}: invalid Excel timestamp; left blank (original in Additional fields)")
+    return None
 
 
 def _take(fields, path, keep_ref_details=False):
@@ -101,7 +142,13 @@ def rule_row(layer, section, rule, warn=None):
             remaining[new] = remaining.pop(old)
 
     row = [layer.package, layer.domain, layer.name, section]
-    for _, path, _ in FIELDS:
+    for title, path, _ in FIELDS:
+        if title in DATE_COLUMNS:
+            group, field, _ = path.split(".")
+            section_fields = rule.get(group)
+            stamp = section_fields.get(field) if isinstance(section_fields, dict) else None
+            row.append(_utc_timestamp(stamp, f"{group}.{field}", warn))
+            continue  # Preserve the original timestamp and offset in Additional fields.
         value = _take(remaining, path, keep_ref_details=path in REFERENCE_FIELDS)
         if path in REFERENCE_FIELDS:
             value = _reference(value, path, layer.objects, warn)

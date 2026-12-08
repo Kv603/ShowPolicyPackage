@@ -7,7 +7,7 @@ from pathlib import Path
 
 from show_package_archive import iter_access_layers
 from show_package_json import read_export_json
-from show_package_rule_rows import COLUMNS, rule_row
+from show_package_rule_rows import COLUMNS, DATE_COLUMNS, rule_row
 
 
 def export(args, output):
@@ -20,7 +20,7 @@ def export(args, output):
     written = disabled = invalid = 0
     layers = iter_access_layers(args.input, extracted=True, json_warning=diagnostic,
                                 json_reader=partial(read_export_json, warn=diagnostic))
-    with workbook_output(output, args.xlsm, COLUMNS) as book:
+    with workbook_output(output, args.xlsm, COLUMNS, date_columns=DATE_COLUMNS) as book:
         for layer in layers:
             layer_written = 0
             with tqdm(total=len(layer.rules), desc=f"{layer.package} / {layer.name}", file=sys.stderr,
