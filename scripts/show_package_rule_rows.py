@@ -5,6 +5,11 @@ import re
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
+if __package__:
+    from .show_package_rule_notes import rule_notes
+else:
+    from show_package_rule_notes import rule_notes
+
 
 # Column title, source field, display width. Context fields come from the layer.
 CONTEXT = (("Package", 22), ("Domain", 22), ("Layer", 26), ("Section", 28))
@@ -25,7 +30,7 @@ FIELDS = (
     ("Created by", "meta-info.creator", 20), ("Created", "meta-info.creation-time.iso-8601", 27),
     ("Modified by", "meta-info.last-modifier", 20), ("Modified", "meta-info.last-modify-time.iso-8601", 27),
 )
-COLUMNS = (*CONTEXT, *((title, width) for title, _, width in FIELDS), ("Additional fields", 50))
+COLUMNS = (*CONTEXT, *((title, width) for title, _, width in FIELDS), ("Our Notes", 64), ("Additional fields", 50))
 DATE_COLUMNS = frozenset(title for title, path, _ in FIELDS if path.endswith(".iso-8601"))
 REFERENCE_FIELDS = {"source", "destination", "service", "action", "domain", "content", "vpn",
                     "time", "install-on", "inline-layer", "service-resource", "tags", "track.type"}
@@ -163,6 +168,7 @@ def rule_row(layer, section, rule, warn=None):
         if isinstance(value, (list, dict)):
             value = _json(value)
         row.append(value)
+    row.append(rule_notes(rule, layer.objects))
     extra = _additional(remaining, "", layer.objects, warn) if remaining else None
     row.append(_json(extra) if extra else None)
     return row

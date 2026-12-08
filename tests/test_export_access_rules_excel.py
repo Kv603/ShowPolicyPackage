@@ -149,6 +149,33 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
                 self.assertEqual((child["Layer"], child["Section"], child["Track type"], child["Content"]),
                                  ("Inspection", "Nested", "Log", "NOT (Any)"))
 
+    def test_notes_in_both_workbook_formats(self):
+        self.put("inline.json", [dict(self.rule, name="Block DNS", service=[{
+            "type": "service-udp", "name": "Lookups", "port": "53"
+        }]), dict(self.rule, name="Rule 42", enabled=False)])
+        for xlsm in (False, True):
+            with self.subTest(xlsm=xlsm):
+                path, _ = self.report(xlsm, self.source)
+                if xlsm:
+                    book = openpyxl.load_workbook(path)
+                    self.addCleanup(book.close)
+                    sheet = book["Rules"]
+                    titles, parent, child = sheet.values
+                    self.assertTrue(sheet.cell(3, titles.index("Our Notes") + 1).alignment.wrap_text)
+                else:
+                    book = xlrd.open_workbook(path, formatting_info=True)
+                    sheet = book.sheet_by_name("Rules")
+                    titles, parent, child = [sheet.row_values(i) for i in range(sheet.nrows)]
+                    style = book.xf_list[sheet.cell_xf_index(2, titles.index("Our Notes"))]
+                    self.assertTrue(style.alignment.text_wrapped)
+                self.assertEqual(list(titles[-2:]), ["Our Notes", "Additional fields"])
+                self.assertFalse(parent[-2])
+                mismatch, dns = child[-2].splitlines()
+                self.assertIn("‘Block’ and the action is Accept", mismatch)
+                self.assertIn("UDP/53 without TCP/53", dns)
+                self.assertEqual(child[titles.index("Comments")], "=1+1")
+                self.assertEqual(json.loads(child[-1])["service"][0]["port"], "53")
+
     def test_timestamp_fallbacks_and_unusable_input(self):
         self.put("base.json", [dict(self.rule, **{
             "hits": {"first-date": {"posix": 0}, "last-date": {"iso-8601": "invalid"}},
