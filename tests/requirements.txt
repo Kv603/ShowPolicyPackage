@@ -1,0 +1,3 @@
+-r ../scripts/requirements.txt
+-r ../scripts/requirements-excel.txt
+xlrd>=2,<3

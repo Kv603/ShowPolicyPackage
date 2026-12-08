@@ -8,6 +8,8 @@ import tarfile
 import zlib
 from collections import defaultdict, deque
 from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 
 class ArchiveError(ValueError):
@@ -27,10 +29,14 @@ def _sanitized_stem(stem):
     return prefix + "_" + digest[:8]
 
 
-def _read_json(archive, member):
+def _read_json(open_member, member, json_reader=None):
     try:
-        with archive.extractfile(member) as stream:
+        with open_member(member) as stream:
+            if json_reader is not None:
+                return json_reader(stream.read(), member.name)
             return json.load(stream)
+    except ArchiveError:
+        raise
     except (ValueError, RecursionError) as exc:
         raise ArchiveError(f"Invalid JSON in {member.name!r}: {exc}") from exc
 
@@ -42,7 +48,9 @@ def _find_member(members, names, description):
     if len(matches) != 1:
         raise ArchiveError(f"Ambiguous {description}: {', '.join(m.name for m in matches)}")
     member = matches[0]
-    if not member.isfile():
+    regular = (member.is_file() and not member.is_symlink()
+               if isinstance(member, Path) else member.isfile())
+    if not regular:
         raise ArchiveError(f"{description} is not a regular file: {member.name!r}")
     return member
 
@@ -66,7 +74,7 @@ def _other_reports(package):
                     yield filename[:-5] + ".json", "layer"
 
 
-def _package_dictionaries(index, members):
+def _package_dictionaries(index, members, allow_plain_objects=False):
     if not isinstance(index, dict) or not isinstance(index.get("policyPackages"), list):
         raise ArchiveError("index.json must contain a policyPackages array")
     selections = {}
@@ -85,6 +93,9 @@ def _package_dictionaries(index, members):
         candidates = {_sanitized_stem(name + "_objects") + ".json"}
         if "/" not in stem and "\\" not in stem:
             candidates.add(stem + ".json")
+        if (allow_plain_objects and len(index["policyPackages"]) == 1
+                and "htmlObjectsFileName" not in metadata and not candidates.intersection(members)):
+            candidates.add("objects.json")
         member = _find_member(members, candidates, f"object dictionary for package {name!r}")
         if member in selections:
             raise ArchiveError(
@@ -102,7 +113,13 @@ def _package_dictionaries(index, members):
 
 
 @contextmanager
-def _open_package(archive_path):
+def _report_files(archive_path, extracted):
+    path = Path(archive_path)
+    if extracted and (path.is_dir() or path.name == "index.json"):
+        directory = path if path.is_dir() else path.parent
+        members = {p.name: [p] for p in directory.iterdir() if p.suffix in (".json", ".html")}
+        yield lambda member: member.open("rb"), members
+        return
     try:
         with gzip.open(archive_path, "rb") as compressed, tarfile.open(
             fileobj=compressed, mode="r:"
@@ -117,11 +134,16 @@ def _open_package(archive_path):
             while compressed.read(1024 * 1024):
                 pass
 
-            index_member = _find_member(members, {"index.json"}, "package index")
-            index = _read_json(archive, index_member)
-            yield archive, members, index, _package_dictionaries(index, members)
+            yield archive.extractfile, members
     except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
         raise ArchiveError(f"Cannot read archive {str(archive_path)!r}: {exc}") from exc
+
+
+@contextmanager
+def _open_package(path, json_reader=None, *, extracted=False):
+    with _report_files(path, extracted) as (open_member, members):
+        index = _read_json(open_member, _find_member(members, {"index.json"}, "package index"), json_reader)
+        yield open_member, members, index, _package_dictionaries(index, members, allow_plain_objects=extracted)
 
 
 def _object_entries(records, member):
@@ -135,13 +157,13 @@ def _object_entries(records, member):
 
 def iter_package_objects(archive_path):
     """Yield (original package name, object dict), inheriting a missing domain from the index."""
-    with _open_package(archive_path) as (archive, members, index, selections):
+    with _open_package(archive_path) as (open_member, members, index, selections):
         domain = index.get("domain")
         if isinstance(domain, str) and domain:
             domain = {"name": domain}
         # Tar member offsets avoid a gzip rewind for every policy package.
         for member in sorted(selections, key=lambda entry: entry.offset_data):
-            for obj in _object_entries(_read_json(archive, member), member):
+            for obj in _object_entries(_read_json(open_member, member), member):
                 if obj.get("domain") is None and isinstance(domain, dict):
                     obj["domain"] = domain
                 yield selections[member], obj
@@ -168,14 +190,14 @@ def _layer_filename(layer, domain):
 _HEADER_LINE = re.compile(rb"^\s*var\s+(rulebase|failed_creating_layer|inline_layer_uid_to_file_name|data)\s*=\s*")
 
 
-def _layer_header(archive, members, filename):
+def _layer_header(open_member, members, filename, json_reader=None, json_warning=None):
     # HtmlUtils writes one declaration per line before the rule data. Read only
     # those JSON literals. Skip the potentially large UID table in bounded chunks.
     details, links = {}, {}
     if filename not in members:
         return details, links
     member = _find_member(members, {filename}, "access layer HTML")
-    with archive.extractfile(member) as stream:
+    with open_member(member) as stream:
         while prefix := stream.readline(512):
             match = _HEADER_LINE.match(prefix)
             if not match:
@@ -187,11 +209,15 @@ def _layer_header(archive, members, filename):
                 break
             line = prefix if prefix.endswith(b"\n") else prefix + stream.readline()
             try:
-                value = json.loads(line[match.end():].strip().removesuffix(b";"))
+                literal = line[match.end():].strip().removesuffix(b";")
+                value = (json_reader(literal, f"{filename} ({key.decode()})")
+                         if json_reader else json.loads(literal))
             except (ValueError, RecursionError) as exc:
                 # The exporter hand-formats the display labels in rulebase;
                 # names containing quotes may make these optional labels invalid.
                 if key == b"rulebase":
+                    if json_warning:
+                        json_warning(f"Invalid optional JSON label in {filename!r}: {exc}")
                     continue
                 raise ArchiveError(f"Invalid {key.decode()} in {filename!r}: {exc}") from exc
             if key == b"failed_creating_layer":
@@ -206,16 +232,36 @@ def _layer_header(archive, members, filename):
     return details, links
 
 
-def _rule_entries(records, member):
+def _rule_entries(records, member, parent_section=""):
+    section = parent_section
+    end = None
     for obj in _object_entries(records, member):
         kind = obj.get("type")
-        if kind == "access-section" and "rulebase" in obj:
-            yield from _rule_entries(obj["rulebase"], member)
+        if kind == "access-section":
+            name = obj.get("name")
+            label = " / ".join(filter(None, (parent_section, name if isinstance(name, str) else "")))
+            if "rulebase" in obj:
+                yield from _rule_entries(obj["rulebase"], member, label)
+                section, end = parent_section, None
+            else:
+                section, end = label, obj.get("to")
         elif kind in ("access-rule", "place-holder"):
-            yield obj
+            number = obj.get("rule-number")
+            if isinstance(end, int) and isinstance(number, int) and number > end:
+                section, end = parent_section, None
+            yield section, obj
 
 
-def _package_access_rules(archive, members, package, index_domain, objects):
+@dataclass
+class AccessRuleLayer:
+    package: str
+    name: str
+    domain: str
+    objects: dict[str, dict]
+    rules: list[tuple[str, dict]]  # (section name, access rule) in export order
+
+
+def _package_access_layers(open_member, members, package, index_domain, objects, json_reader, json_warning):
     # Include a shared layer once per package, even if several rules point to it.
     package_name = package["packageName"]
     pending = deque()
@@ -239,11 +285,12 @@ def _package_access_rules(archive, members, package, index_domain, objects):
                 raise ArchiveError(f"Access layers in package {package_name!r} share file {filename!r}")
             continue
         seen_files[filename] = uid
-        details, links = _layer_header(archive, members, filename)
+        details, links = _layer_header(open_member, members, filename, json_reader, json_warning)
         name = layer.get("name") or details.get("layer") or uid or filename[:-5]
         domain = _layer_domain(layer.get("domain")) or _layer_domain(details.get("domain")) or parent_domain
         member = _find_member(members, {filename[:-5] + ".json"}, f"access layer {name!r} in {package_name!r}")
-        for rule in _rule_entries(_read_json(archive, member), member):
+        rules = []
+        for section, rule in _rule_entries(_read_json(open_member, member, json_reader), member):
             child = rule.get("inline-layer")
             if child is not None:
                 reference = child if isinstance(child, dict) else {"uid": child}
@@ -257,12 +304,13 @@ def _package_access_rules(archive, members, package, index_domain, objects):
                     pending.append((child_layer, domain))
                     queued_uids.add(child_uid)
             if rule.get("type") == "access-rule":
-                yield package_name, name, domain, rule, objects
+                rules.append((section, rule))
+        yield AccessRuleLayer(package_name, name, domain, objects, rules)
 
 
-def iter_access_rules(archive_path):
-    """Yield (package, layer, domain, rule, objects by UID) for every reachable access rule."""
-    with _open_package(archive_path) as (archive, members, index, selections):
+def iter_access_layers(path, *, json_reader=None, json_warning=None, extracted=False):
+    """Read one indexed or inline Access Control layer at a time."""
+    with _open_package(path, json_reader, extracted=extracted) as (open_member, members, index, selections):
         dictionaries = {name: member for member, name in selections.items()}
         domain = _layer_domain(index.get("domain"))
         for package in index["policyPackages"]:
@@ -271,7 +319,14 @@ def iter_access_rules(archive_path):
                 raise ArchiveError(f"Invalid accessLayers in package {package['packageName']!r}")
             if layers:
                 member = dictionaries[package["packageName"]]
-                objects = {obj["uid"]: obj for obj in _object_entries(_read_json(archive, member), member)
+                objects = {obj["uid"]: obj for obj in _object_entries(_read_json(open_member, member, json_reader), member)
                            if isinstance(obj.get("uid"), str)}
-                yield from _package_access_rules(archive, members, package, domain, objects)
+                yield from _package_access_layers(open_member, members, package, domain, objects, json_reader, json_warning)
                 del objects
+
+
+def iter_access_rules(archive_path):
+    """Yield (package, layer, domain, rule, objects by UID) for every reachable access rule."""
+    for layer in iter_access_layers(archive_path):
+        for _, rule in layer.rules:
+            yield layer.package, layer.name, layer.domain, rule, layer.objects
