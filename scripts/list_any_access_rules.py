@@ -6,10 +6,9 @@ import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from show_package_archive import ArchiveError, iter_access_rules
+from show_package_archive import ANY_UID, ArchiveError, iter_access_rules
 
 
-ANY_UID = "97aeb369-9aea-11d5-bd16-0090272ccb30"
 HEADERS = ("package", "domain", "layer", "rule_number", "rule_uid", "rule_name",
            "enabled", "action", "source", "destination", "destination_port")
 

@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+ANY_UID = "97aeb369-9aea-11d5-bd16-0090272ccb30"
+
 
 class ArchiveError(ValueError):
     """The export could not be read or its package dictionaries are ambiguous."""
@@ -251,6 +253,8 @@ def _rule_entries(records, member, parent_section=""):
             if isinstance(end, int) and isinstance(number, int) and number > end:
                 section, end = parent_section, None
             yield section, obj
+        else:
+            yield section, obj  # An unrecognized record prevents proving this layer empty.
 
 
 @dataclass
@@ -261,6 +265,7 @@ class AccessRuleLayer:
     objects: dict[str, dict]
     rules: list[tuple[str, dict]]  # (section name, access rule) in export order
     open_inline: Callable[[object], "AccessRuleLayer | None"] | None = None
+    empty_inline_names: dict[str, str] | None = None
 
 
 def _inline_target(child, member, objects, indexed, links):
@@ -282,6 +287,8 @@ def _package_access_layers(open_member, members, package, index_domain, objects,
     indexed = {}
     visited_uids = set()
     seen_files = {}
+    empty_by_uid = {}
+    empty_by_file = {}
     for layer in package["accessLayers"]:
         if not isinstance(layer, dict):
             raise ArchiveError(f"Invalid access layer in package {package_name!r}")
@@ -304,6 +311,8 @@ def _package_access_layers(open_member, members, package, index_domain, objects,
                 raise ArchiveError(f"Access layers in package {package_name!r} share file {filename!r}")
             if defer_inline and uid:
                 seen_files[filename] = uid
+                if filename in empty_by_file:
+                    empty_by_uid[uid] = empty_by_file[filename]
             return None
         seen_files[filename] = uid
         details, links = _layer_header(open_member, members, filename, json_reader, json_warning)
@@ -315,7 +324,12 @@ def _package_access_layers(open_member, members, package, index_domain, objects,
             return read_layer(_inline_target(child, member, objects, indexed, links), domain)
 
         rules = []
+        confirmed_empty = True
         for section, rule in _rule_entries(_read_json(open_member, member, json_reader), member):
+            if rule.get("type") != "access-rule" or rule.get("enabled") is not False:
+                confirmed_empty = False
+            if rule.get("type") not in ("access-rule", "place-holder"):
+                continue
             child = rule.get("inline-layer")
             if not defer_inline and child is not None:
                 target = _inline_target(child, member, objects, indexed, links)
@@ -324,7 +338,12 @@ def _package_access_layers(open_member, members, package, index_domain, objects,
                     queued_uids.add(target["uid"])
             if rule.get("type") == "access-rule":
                 rules.append((section, rule))
-        return AccessRuleLayer(package_name, name, domain, objects, rules, open_inline if defer_inline else None)
+        if defer_inline and confirmed_empty:
+            empty_by_file[filename] = name
+            if isinstance(uid, str):
+                empty_by_uid[uid] = name
+        return AccessRuleLayer(package_name, name, domain, objects, rules, open_inline if defer_inline else None,
+                               empty_by_uid if defer_inline else None)
 
     while pending:
         layer = read_layer(*pending.popleft())
