@@ -53,7 +53,7 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
         }
         self.put("base.json", [
             {"type": "access-section", "name": "Outbound", "from": 51, "to": 51},
-            self.rule, dict(self.rule, enabled=False, **{"inline-layer": "child"}),
+            dict(self.rule, **{"inline-layer": "child"}), dict(self.rule, enabled=False, **{"inline-layer": "child"}),
             dict(self.rule, enabled="false"), dict(self.rule, enabled=False, **{"inline-layer": "child"}),
         ])
         self.put("base.html", b'var inline_layer_uid_to_file_name = {"child":"inline.html"};\nvar data = [];')
@@ -182,15 +182,84 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
         self.put("index.json", {"policyPackages": [
             {"packageName": name, "accessLayers": [layer]} for name in ("East", "West")
         ]})
-        self.put("shared.json", [{"type": "access-rule", "enabled": True, "source": ["same"]}])
+        self.put("shared.json", [{"type": "access-rule", "enabled": True, "inline-layer": "inner"}])
+        self.put("inner.json", [{"type": "access-rule", "enabled": True, "source": ["same"]}])
         for name in ("East", "West"):
-            self.put(f"{name}_objects.json", [{"uid": "same", "name": f"{name} site"}])
+            self.put(f"{name}_objects.json", [{"uid": "same", "name": f"{name} site"},
+                                              {"uid": "inner", "name": "Inner", "htmlFileName": "inner.html"}])
         path, _ = self.report(True, self.archive())
         book = openpyxl.load_workbook(path)
         self.addCleanup(book.close)
         head, *rows = book.active.values
-        self.assertEqual([(r[head.index("Package")], r[head.index("Source")]) for r in rows],
-                         [("East", "East site"), ("West", "West site")])
+        self.assertEqual([(r[head.index("Package")], r[head.index("Layer")], r[head.index("Source")]) for r in rows],
+                         [("East", "Shared", None), ("East", "Inner", "East site"),
+                          ("West", "Shared", None), ("West", "Inner", "West site")])
+
+    def test_inner_layers_expand_in_place_at_first_enabled_use(self):
+        def rule(uid, number, child=None, enabled=True):
+            record = {"uid": uid, "rule-number": number, "type": "access-rule", "enabled": enabled}
+            if child:
+                record["inline-layer"] = child
+            return record
+
+        roots = [{"uid": "base", "name": "Base", "htmlFileName": "base.html"},
+                 {"uid": "b", "name": "Inspection", "htmlFileName": "also-indexed.html"},
+                 {"uid": "end", "name": "Final", "htmlFileName": "final.html"}]
+        self.put("index.json", {"policyPackages": [{"packageName": "HQ", "accessLayers": roots}]})
+        self.put("objects.json", [{"uid": "a", "name": "Inspection"}, {"uid": "b", "name": "Inspection"},
+                                  {"uid": "g", "name": "Logging"}])
+        self.put("base.html", b'var inline_layer_uid_to_file_name = {"a":"a.html"};')
+        self.put("base.json", [rule("disabled", 10, "a", False), rule("before", 15),
+                               rule("first", 20, "a"), rule("again", 25, "a"),
+                               rule("other", 30, "b"), rule("after", 35)])
+        self.put("a.json", [{"type": "access-section", "name": "Inside", "rulebase": [
+            rule("nested-call", 1, "g"), rule("hidden", 2, enabled=False), rule("resume", 3),
+        ]}])
+        self.put("a.html", b'var inline_layer_uid_to_file_name = {"g":"g.html"};')
+        self.put("g.json", [rule("cycle", 1, "a")])
+        self.put("also-indexed.json", [rule("shared-grandchild", 1, "g")])
+        self.put("final.json", [rule("final", 1)])
+        expected = [
+            ("before", "Base", "", 15), ("first", "Base", "", 20),
+            ("nested-call", "Inspection", "Inside", 1), ("cycle", "Logging", "", 1),
+            ("resume", "Inspection", "Inside", 3), ("again", "Base", "", 25),
+            ("other", "Base", "", 30), ("shared-grandchild", "Inspection", "", 1),
+            ("after", "Base", "", 35), ("final", "Final", "", 1),
+        ]
+        for xlsm in (False, True):
+            with self.subTest(xlsm=xlsm):
+                path, _ = self.report(xlsm, self.archive() if xlsm else self.source)
+                if xlsm:
+                    book = openpyxl.load_workbook(path, read_only=True)
+                    try:
+                        headers, *data = book["Rules"].values
+                    finally:
+                        book.close()
+                else:
+                    sheet = xlrd.open_workbook(path).sheet_by_name("Rules")
+                    headers, *data = [sheet.row_values(i) for i in range(sheet.nrows)]
+                rows = [dict(zip(headers, row)) for row in data]
+                self.assertEqual([(r["Rule UID"], r["Layer"], r["Section"] or "", r["Rule number"])
+                                  for r in rows], expected)
+
+    def test_only_enabled_access_rules_can_open_a_child(self):
+        self.put("inline.json", b'[invalid JSON')
+        self.put("base.json", [
+            dict(self.rule, enabled=False, **{"inline-layer": "child"}),
+            dict(self.rule, enabled=False, **{"inline-layer": {}}),
+            dict(self.rule, enabled="true", **{"inline-layer": "missing"}),
+            dict(self.rule, type="place-holder", **{"inline-layer": "child"}),
+            self.rule,
+        ])
+        path, result = self.report(False, self.source)
+        self.assertIn("1 enabled rules", result.stdout)
+        self.assertEqual(result.stderr, "")
+        previous = path.read_bytes()
+        self.put("base.json", [dict(self.rule, **{"inline-layer": "missing"})])
+        result = self.invoke(self.source, "-o", str(path))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing", result.stderr)
+        self.assertEqual(path.read_bytes(), previous)
 
     def test_optional_html_label_json_warning_is_always_visible(self):
         self.put("base.html", b'var rulebase = {bad label};\n'

@@ -123,6 +123,15 @@ class AnyAccessRuleCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.parse_report(result.stdout), [])
 
+    def test_csv_keeps_layer_order_and_follows_disabled_parent(self):
+        self.write_archive([rule(1, enabled=False, **{"inline-layer": "child"}), rule(2)],
+                           objects=[{"uid": "child", "name": "Inner", "htmlFileName": "inner.html"}],
+                           extra={"inner.json": [rule(3)]})
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["rule_uid"] for r in self.parse_report(result.stdout)],
+                         ["rule-1", "rule-2", "rule-3"])
+
     def test_inline_layer_from_package_dictionary_when_html_is_absent(self):
         self.write_archive([rule(1, source=["limited"], **{"inline-layer": "child"})],
                            objects=[{"uid": "child", "name": "Inner", "type": "access-layer",
