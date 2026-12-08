@@ -7,6 +7,7 @@ import re
 import tarfile
 import zlib
 from collections import defaultdict, deque
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -259,57 +260,84 @@ class AccessRuleLayer:
     domain: str
     objects: dict[str, dict]
     rules: list[tuple[str, dict]]  # (section name, access rule) in export order
+    open_inline: Callable[[object], "AccessRuleLayer | None"] | None = None
 
 
-def _package_access_layers(open_member, members, package, index_domain, objects, json_reader, json_warning):
-    # Include a shared layer once per package, even if several rules point to it.
+def _inline_target(child, member, objects, indexed, links):
+    reference = child if isinstance(child, dict) else {"uid": child}
+    uid = reference.get("uid")
+    if not isinstance(uid, str) or not uid:
+        raise ArchiveError(f"Invalid inline layer reference in {member.name!r}")
+    # The index may describe this target as an ordered layer as well.
+    target = {**objects.get(uid, {}), **indexed.get(uid, {}), **reference}
+    if uid in links:
+        target["htmlFileName"] = links[uid]
+    return target
+
+
+def _package_access_layers(open_member, members, package, index_domain, objects, json_reader, json_warning,
+                           defer_inline):
     package_name = package["packageName"]
     pending = deque()
-    queued_uids = set()
+    indexed = {}
+    visited_uids = set()
     seen_files = {}
     for layer in package["accessLayers"]:
         if not isinstance(layer, dict):
             raise ArchiveError(f"Invalid access layer in package {package_name!r}")
         uid = layer.get("uid")
         if isinstance(uid, str):
-            queued_uids.add(uid)
+            indexed[uid] = layer
         pending.append((layer, index_domain))
+    queued_uids = set(indexed)
 
-    while pending:
-        layer, parent_domain = pending.popleft()
+    def read_layer(layer, parent_domain):
+        uid = layer.get("uid")
+        if defer_inline and isinstance(uid, str):
+            if uid in visited_uids:
+                return None
+            visited_uids.add(uid)
         domain = _layer_domain(layer.get("domain")) or parent_domain
         filename = _layer_filename(layer, domain)
-        uid = layer.get("uid")
         if filename in seen_files:
             if uid and seen_files[filename] and uid != seen_files[filename]:
                 raise ArchiveError(f"Access layers in package {package_name!r} share file {filename!r}")
-            continue
+            if defer_inline and uid:
+                seen_files[filename] = uid
+            return None
         seen_files[filename] = uid
         details, links = _layer_header(open_member, members, filename, json_reader, json_warning)
         name = layer.get("name") or details.get("layer") or uid or filename[:-5]
         domain = _layer_domain(layer.get("domain")) or _layer_domain(details.get("domain")) or parent_domain
         member = _find_member(members, {filename[:-5] + ".json"}, f"access layer {name!r} in {package_name!r}")
+
+        def open_inline(child):
+            return read_layer(_inline_target(child, member, objects, indexed, links), domain)
+
         rules = []
         for section, rule in _rule_entries(_read_json(open_member, member, json_reader), member):
             child = rule.get("inline-layer")
-            if child is not None:
-                reference = child if isinstance(child, dict) else {"uid": child}
-                child_uid = reference.get("uid")
-                if not isinstance(child_uid, str) or not child_uid:
-                    raise ArchiveError(f"Invalid inline layer reference in {member.name!r}")
-                if child_uid not in queued_uids:
-                    child_layer = {**objects.get(child_uid, {}), **reference}
-                    if child_uid in links:
-                        child_layer["htmlFileName"] = links[child_uid]
-                    pending.append((child_layer, domain))
-                    queued_uids.add(child_uid)
+            if not defer_inline and child is not None:
+                target = _inline_target(child, member, objects, indexed, links)
+                if target["uid"] not in queued_uids:
+                    pending.append((target, domain))
+                    queued_uids.add(target["uid"])
             if rule.get("type") == "access-rule":
                 rules.append((section, rule))
-        yield AccessRuleLayer(package_name, name, domain, objects, rules)
+        return AccessRuleLayer(package_name, name, domain, objects, rules, open_inline if defer_inline else None)
+
+    while pending:
+        layer = read_layer(*pending.popleft())
+        if layer is not None:
+            yield layer
 
 
-def iter_access_layers(path, *, json_reader=None, json_warning=None, extracted=False):
-    """Read one indexed or inline Access Control layer at a time."""
+def iter_access_layers(path, *, json_reader=None, json_warning=None, extracted=False, defer_inline=False):
+    """Yield all layers breadth-first by default.
+
+    With defer_inline, yield indexed roots. While iterating, call the layer's
+    open_inline(ref) to read a child. Each layer is returned once per package.
+    """
     with _open_package(path, json_reader, extracted=extracted) as (open_member, members, index, selections):
         dictionaries = {name: member for member, name in selections.items()}
         domain = _layer_domain(index.get("domain"))
@@ -321,7 +349,8 @@ def iter_access_layers(path, *, json_reader=None, json_warning=None, extracted=F
                 member = dictionaries[package["packageName"]]
                 objects = {obj["uid"]: obj for obj in _object_entries(_read_json(open_member, member, json_reader), member)
                            if isinstance(obj.get("uid"), str)}
-                yield from _package_access_layers(open_member, members, package, domain, objects, json_reader, json_warning)
+                yield from _package_access_layers(open_member, members, package, domain, objects,
+                                                  json_reader, json_warning, defer_inline)
                 del objects
 
 

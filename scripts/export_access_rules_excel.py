@@ -18,10 +18,11 @@ def export(args, output):
         tqdm.write(prefix + message, file=sys.stderr)
 
     written = disabled = invalid = 0
-    layers = iter_access_layers(args.input, extracted=True, json_warning=diagnostic,
-                                json_reader=partial(read_export_json, warn=diagnostic))
+    roots = iter_access_layers(args.input, extracted=True, defer_inline=True, json_warning=diagnostic,
+                               json_reader=partial(read_export_json, warn=diagnostic))
     with workbook_output(output, args.xlsm, COLUMNS, date_columns=DATE_COLUMNS) as book:
-        for layer in layers:
+        def write_layer(layer):
+            nonlocal written, disabled, invalid
             layer_written = 0
             with tqdm(total=len(layer.rules), desc=f"{layer.package} / {layer.name}", file=sys.stderr,
                       disable=not args.progress, ascii=True, unit="rule",
@@ -45,6 +46,24 @@ def export(args, output):
                     if args.progress:
                         bar.set_postfix(written=layer_written, refresh=False)
                         bar.update()
+                    if enabled is True and rule.get("inline-layer") is not None:
+                        child = layer.open_inline(rule["inline-layer"])
+                        if child is not None:
+                            yield child
+
+        # Suspend the parent after writing its calling rule, then resume it
+        # when the child's rules and any nested inner layers have been written.
+        stack = [roots]
+        try:
+            while stack:
+                layer = next(stack[-1], None)
+                if layer is None:
+                    stack.pop()
+                else:
+                    stack.append(write_layer(layer))
+        finally:
+            for iterator in reversed(stack):
+                iterator.close()
     print(f"Wrote {written} enabled rules to {output} "
           f"({disabled} disabled, {invalid} with missing or invalid enabled state).")
 
