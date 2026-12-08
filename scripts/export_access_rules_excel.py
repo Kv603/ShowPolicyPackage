@@ -7,6 +7,8 @@ from pathlib import Path
 
 from show_package_archive import iter_access_layers
 from show_package_json import read_export_json
+from show_package_layer_notes import LayerReview
+from show_package_rule_notes import reference_uid
 from show_package_rule_rows import COLUMNS, DATE_COLUMNS, rule_row
 
 
@@ -24,10 +26,12 @@ def export(args, output):
         def write_layer(layer):
             nonlocal written, disabled, invalid
             layer_written = 0
+            review = LayerReview(layer)
             with tqdm(total=len(layer.rules), desc=f"{layer.package} / {layer.name}", file=sys.stderr,
                       disable=not args.progress, ascii=True, unit="rule",
                       bar_format="{desc} |{bar:18}| {n_fmt}/{total_fmt} scanned{postfix}") as bar:
                 for section, rule in layer.rules:
+                    child = None
                     enabled = rule.get("enabled")
                     if enabled is False:
                         disabled += 1
@@ -36,7 +40,12 @@ def export(args, output):
                                    f"{rule.get('rule-number', '?')} ({rule.get('uid', '?')})")
                         if enabled is True:
                             warn = partial(diagnostic, prefix=f"{context}: ") if args.warnings else None
-                            book.append(rule_row(layer, section, rule, warn))
+                            target = rule.get("inline-layer")
+                            empty_inline = None
+                            if target is not None:
+                                child = layer.open_inline(target)
+                                empty_inline = layer.empty_inline_names.get(reference_uid(target))
+                            book.append(rule_row(layer, section, rule, warn, review=review, empty_inline=empty_inline))
                             layer_written += 1
                             written += 1
                         else:
@@ -46,10 +55,8 @@ def export(args, output):
                     if args.progress:
                         bar.set_postfix(written=layer_written, refresh=False)
                         bar.update()
-                    if enabled is True and rule.get("inline-layer") is not None:
-                        child = layer.open_inline(rule["inline-layer"])
-                        if child is not None:
-                            yield child
+                    if child is not None:
+                        yield child
 
         # Suspend the parent after writing its calling rule, then resume it
         # when the child's rules and any nested inner layers have been written.

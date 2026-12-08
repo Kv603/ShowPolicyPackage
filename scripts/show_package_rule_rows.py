@@ -136,7 +136,7 @@ def _additional(value, path, objects, warn):
     return value
 
 
-def rule_row(layer, section, rule, warn=None):
+def rule_row(layer, section, rule, warn=None, *, review=None, empty_inline=None):
     remaining = deepcopy(rule)
     remaining.pop("type", None)  # Selected by the archive reader.
     if isinstance(remaining.get("track"), str):
@@ -168,7 +168,9 @@ def rule_row(layer, section, rule, warn=None):
         if isinstance(value, (list, dict)):
             value = _json(value)
         row.append(value)
-    row.append(rule_notes(rule, layer.objects))
+    row.append(rule_notes(rule, layer.objects, empty_inline=empty_inline,
+                          conflict=review.earlier_conflict(rule) if review else None,
+                          duplicate=review.duplicate_name(rule) if review else None))
     extra = _additional(remaining, "", layer.objects, warn) if remaining else None
     row.append(_json(extra) if extra else None)
     return row

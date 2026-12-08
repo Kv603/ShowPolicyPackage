@@ -288,6 +288,56 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
         self.assertIn("missing", result.stderr)
         self.assertEqual(path.read_bytes(), previous)
 
+    def test_each_caller_checks_child_even_after_first_expansion(self):
+        callers = [dict(self.rule, uid=uid, name=uid, **{"inline-layer": "child"})
+                   for uid in ("first", "second")]
+        self.put("base.json", callers)
+        for child, empty in (([], True), ([dict(self.rule, enabled=False)], True),
+                             ([dict(self.rule, enabled=True)], False),
+                             ([dict(self.rule, enabled="unknown")], False),
+                             ([dict(self.rule, type="place-holder")], False)):
+            with self.subTest(child=child):
+                self.put("inline.json", child)
+                path, _ = self.report(True, self.source)
+                book = openpyxl.load_workbook(path, read_only=True)
+                try:
+                    headers, *data = book["Rules"].values
+                finally:
+                    book.close()
+                notes = {r[headers.index("Rule UID")]: r[headers.index("Our Notes")] or "" for r in data}
+                for uid in ("first", "second"):
+                    self.assertEqual("Inline layer Inspection contains no enabled Access Control rules"
+                                     in notes[uid], empty)
+
+    def test_related_notes_use_inline_layer_order_in_both_formats(self):
+        base = dict(self.rule, name="Payroll API", source=["host"], destination=["host"],
+                    **{"action-settings": {}, "content-direction": "any", "destination-negate": False})
+        self.put("base.json", [dict(base, uid="parent", action="Drop"),
+                               dict(base, uid="caller", name="Inspect traffic", **{"inline-layer": "child"})])
+        self.put("inline.json", [dict(base, uid="disabled", enabled=False, action="Drop"),
+                                 dict(base, uid="accept", action="Accept", **{"rule-number": 1}),
+                                 dict(base, uid="reject", action="Reject", **{"rule-number": 2})])
+        for xlsm in (False, True):
+            with self.subTest(xlsm=xlsm):
+                path, _ = self.report(xlsm, self.archive())
+                if xlsm:
+                    book = openpyxl.load_workbook(path, read_only=True)
+                    try:
+                        headers, *rows = book["Rules"].values
+                    finally:
+                        book.close()
+                else:
+                    sheet = xlrd.open_workbook(path).sheet_by_name("Rules")
+                    headers, *rows = [sheet.row_values(i) for i in range(sheet.nrows)]
+                notes = {r[headers.index("Rule UID")]: r[headers.index("Our Notes")] or "" for r in rows}
+                self.assertEqual(list(notes), ["parent", "caller", "accept", "reject"])
+                self.assertFalse(notes["parent"])
+                self.assertFalse(notes["caller"])
+                self.assertNotIn("Earlier rule", notes["accept"])
+                self.assertIn("also used by 2 (reject)", notes["accept"])
+                self.assertIn("Earlier rule 1 (accept)", notes["reject"])
+                self.assertIn("also used by 1 (accept)", notes["reject"])
+
     def test_optional_html_label_json_warning_is_always_visible(self):
         self.put("base.html", b'var rulebase = {bad label};\n'
                  b'var inline_layer_uid_to_file_name = {"child":"inline.html"};\nvar data = [];')
