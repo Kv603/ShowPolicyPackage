@@ -14,6 +14,29 @@ lists all the available items to display.
 	
 • Log file (e.g. show_package-yyyy-mm-dd_HH-MM-ss.elg) - A log file containing debug information.
 
+## Export enabled Access Control rules to Excel
+
+Run the offline exporter with Python 3.10 or later. It accepts a Show Package `.tar.gz`, an extracted package directory, or the directory's `index.json`.
+
+```sh
+python -m pip install -r scripts/requirements-excel.txt
+python scripts/export_access_rules_excel.py show_package.tar.gz -o rules.xls
+python scripts/export_access_rules_excel.py ./extracted-package/index.json --xlsm -o rules.xlsm --progress --warnings
+```
+
+Each row on a **Rules** sheet represents an Access Control rule with its own `enabled` flag set to JSON `true`. The exporter includes zero-hit and time-restricted rules and follows inline layers even through disabled parent rules. Shared layers appear once per package. The report includes the package, layer, section, rule number and UID, matching criteria, action, tracking, comments, hits, and audit information. Other fields appear as JSON in **Additional fields**. Object names come from the package dictionary or the name embedded in a reference. An unresolved UID stays visible. Multiple objects appear on separate lines in their original order, and negated criteria are marked `NOT (...)`.
+
+The default output is `access_rules.xls` in the working directory. The `--xlsm` flag selects a macro-enabled workbook with no bundled VBA code. Both formats preserve formula-like names and comments as literal text. When a sheet fills up, the next **Rules** sheet repeats the header. A cell that exceeds Excel's text or line-break limits points to the **Long values** sheets. Match the rules sheet, Excel row, and field, then concatenate the text parts in part-number order.
+
+`--progress` displays a progress bar per layer on STDERR. `--warnings` adds diagnostics for unresolved references and missing or invalid enabled flags. JSON format diagnostics always go to STDERR. The reader recognizes byte-order marks and repairs trailing commas outside quoted strings. Ambiguous duplicate keys, truncated JSON, and missing layer exports produce a nonzero exit and preserve any existing workbook. Successful runs print counts of enabled, disabled, and unclassifiable rules.
+
+To run the complete Python test suite, including workbook read-back tests, install the test requirements and run discovery.
+
+```sh
+python -m pip install -r tests/requirements.txt
+python -m unittest discover -s tests
+```
+
 ## List Access Control rules with Any in all three fields
 
 Run this offline Python 3.10+ parser against a Show Package archive to list rules where **source, destination, and destination port** each explicitly contain the Check Point `Any` object. Check Point stores the destination-port criterion in the rule's `service` field.
