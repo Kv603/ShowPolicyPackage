@@ -5,6 +5,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -42,8 +43,12 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
             "destination-negate": True, "service": ["svc"], "comments": "=1+1",
             "content": ["any"], "time": ["any"], "vpn": ["any"], "install-on": ["host"],
             "tags": [{"uid": "tag", "name": "External"}], "track": {"type": "log", "per-connection": True},
-            "hits": {"value": 34875, "last-date": {"iso-8601": "2026-01-02T12:00-0400", "posix": 123}},
-            "meta-info": {"creator": "user"}, "custom-fields": {"field-1": UNKNOWN},
+            "hits": {"value": 34875, "first-date": {"iso-8601": "2026-01-02T01:15:05.125+05:30"},
+                     "last-date": {"iso-8601": "2026-01-02T12:00-0400"}},
+            "meta-info": {"creator": "user", "creation-time": {"iso-8601": "2025-10-10T11:08-0400",
+                                                              "posix": 1760108891185},
+                          "last-modify-time": {"iso-8601": "2026-01-05T09:00:00Z"}},
+            "custom-fields": {"field-1": UNKNOWN},
             "action-settings": {"linked-object": "host"},
         }
         self.put("base.json", [
@@ -81,6 +86,10 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
         return path, result
 
     def test_both_formats_resolve_and_preserve_excel_types(self):
+        dates = {
+            "Created": datetime(2025, 10, 10, 15, 8, 11, 185000), "Modified": datetime(2026, 1, 5, 9),
+            "First hit": datetime(2026, 1, 1, 19, 45, 5, 125000), "Last hit": datetime(2026, 1, 2, 16),
+        }
         for xlsm in (False, True):
             with self.subTest(xlsm=xlsm):
                 path, result = self.report(xlsm, self.archive() if xlsm else self.source)
@@ -101,30 +110,64 @@ class ExportAccessRulesExcelTests(unittest.TestCase):
                     self.assertEqual(sheet.cell(2, titles.index("Rule name") + 1).data_type, "s")
                     self.assertEqual(sheet.cell(2, titles.index("Hits") + 1).data_type, "n")
                     self.assertEqual(sheet.cell(2, titles.index("Track per connection") + 1).data_type, "b")
+                    for name, expected in dates.items():
+                        cell = sheet.cell(2, titles.index(name) + 1)
+                        self.assertEqual((cell.data_type, cell.value), ("d", expected), name)
+                        self.assertEqual(cell.number_format, openpyxl.styles.numbers.BUILTIN_FORMATS[22])
+                        self.assertEqual(sheet.column_dimensions[cell.column_letter].number_format, cell.number_format)
+                        self.assertIsNone(sheet.cell(3, cell.column).value)
                 else:
                     self.assertEqual(path.read_bytes()[:8], bytes.fromhex("d0cf11e0a1b11ae1"))
-                    book = xlrd.open_workbook(path)
+                    book = xlrd.open_workbook(path, formatting_info=True)
                     sheet = book.sheet_by_name("Rules")
                     titles, *values = [sheet.row_values(i) for i in range(sheet.nrows)]
                     self.assertEqual(sheet.cell_type(1, titles.index("Rule name")), xlrd.XL_CELL_TEXT)
                     self.assertEqual(sheet.cell_type(1, titles.index("Hits")), xlrd.XL_CELL_NUMBER)
                     self.assertEqual(sheet.cell_type(1, titles.index("Track per connection")), xlrd.XL_CELL_BOOLEAN)
+                    for name, expected in dates.items():
+                        col = titles.index(name)
+                        cell = sheet.cell(1, col)
+                        self.assertEqual(cell.ctype, xlrd.XL_CELL_DATE, name)
+                        self.assertEqual(xlrd.xldate_as_datetime(cell.value, book.datemode), expected, name)
+                        self.assertEqual(book.xf_list[cell.xf_index].format_key, 22)
+                        self.assertEqual(book.xf_list[sheet.colinfo_map[col].xf_index].format_key, 22)
+                        self.assertEqual(sheet.cell_value(2, col), "")
                 parent, child = [dict(zip(titles, row)) for row in values]
                 for key, expected in {
                     "Package": "HQ", "Domain": "Layer domain", "Section": "Outbound", "Rule domain": "Rule domain",
                     "Rule name": LABEL, "Rule number": 51, "Rule UID": "rule-id", "Action": "Accept",
                     "Source": "Web host\nAny\nWeb host", "Destination": "NOT (Any\n" + UNKNOWN + ")",
                     "Service": "HTTPS", "Track type": "Log", "Hits": 34875, "Created by": "Auditor",
-                    "Tags": "External", "Comments": "=1+1", "Last hit": "2026-01-02T12:00-0400",
+                    "Tags": "External", "Comments": "=1+1",
                 }.items():
                     self.assertEqual(parent[key], expected, key)
                 extra = json.loads(parent["Additional fields"])
                 self.assertEqual(extra["action-settings"]["linked-object"], "Web host")
                 self.assertEqual(extra["custom-fields"]["field-1"], UNKNOWN)
-                self.assertEqual(extra["hits"]["last-date"]["posix"], 123)
+                self.assertEqual(extra["meta-info"]["creation-time"]["posix"], 1760108891185)
                 self.assertEqual(extra["domain"]["domain-type"], "domain")
                 self.assertEqual((child["Layer"], child["Section"], child["Track type"], child["Content"]),
                                  ("Inspection", "Nested", "Log", "NOT (Any)"))
+
+    def test_timestamp_fallbacks_and_unusable_input(self):
+        self.put("base.json", [dict(self.rule, **{
+            "hits": {"first-date": {"posix": 0}, "last-date": {"iso-8601": "invalid"}},
+            "meta-info": {"creation-time": {"posix": "invalid", "iso-8601": "2026-01-05T09:00:00"},
+                          "last-modify-time": {"iso-8601": "1800-01-01T00:00:00Z"}},
+        })])
+        path, result = self.report(True, self.source, "--warnings")
+        self.assertIn("creation-time.posix", result.stderr)
+        self.assertIn("hits.last-date", result.stderr)
+        self.assertIn("last-modify-time", result.stderr)
+        book = openpyxl.load_workbook(path)
+        self.addCleanup(book.close)
+        head, data = book.active.values
+        row = dict(zip(head, data))
+        self.assertEqual(row["First hit"], datetime(1970, 1, 1))
+        self.assertEqual(row["Created"], datetime(2026, 1, 5, 9))
+        self.assertIsNone(row["Last hit"])
+        self.assertIsNone(row["Modified"])
+        self.assertEqual(json.loads(row["Additional fields"])["hits"]["last-date"]["iso-8601"], "invalid")
 
     def test_index_input_progress_and_optional_warnings(self):
         _, result = self.report(False, self.source / "index.json", "--progress", "--warnings")
