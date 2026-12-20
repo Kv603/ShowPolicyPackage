@@ -1,7 +1,9 @@
 import csv
 import io
 import json
+import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -73,6 +75,127 @@ class ExportObjectsCLITests(unittest.TestCase):
             self.assertEqual(list(row), headers)
             self.assertNotIn(None, row.values())
         return rows
+
+    def test_standalone_objects_without_index(self):
+        self.archive = self.root / "export folder" / "objects.json"
+        self.archive.parent.mkdir()
+        self.archive.write_text(json.dumps([
+            {"type": "host", "ipv4-address": "1.1.1.1", "domain": {"name": "Global"}},
+            {"type": "dns-domain", "name": ".example.org", "is-sub-domain": False},
+            {"type": "application-site", "url-list": ["https://example.org/path"], "domain": "Local"},
+        ]), encoding="utf-8")
+        result = self.export("--no-registry", "--verbose", "--progress")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [ip] = self.read_report(self.root / IP_REPORT, IP_HEADERS)
+        [dns] = self.read_report(self.root / DNS_REPORT, DNS_HEADERS)
+        [url] = self.read_report(self.root / URL_REPORT, URL_HEADERS)
+        self.assertEqual((ip["package"], dns["package"], url["package"]), ("", "", ""))
+        self.assertEqual((ip["domain"], dns["domain"], url["domain"]), ("Global", "", "Local"))
+        self.assertEqual(ip["lookup_status"], "NOT_REQUESTED")
+        self.assertEqual((dns["dns_name"], url["hostname"]), ("example.org", "example.org"))
+
+    def test_named_dictionary_ignores_neighboring_files(self):
+        self.archive = self.root / "Sales_EU_objects.JSON"
+        self.archive.write_text('[{"type":"host","ipv4-address":"10.0.0.1"}]', encoding="utf-8")
+        (self.root / "index.json").write_text("broken", encoding="utf-8")
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [ip] = self.read_report(self.root / IP_REPORT, IP_HEADERS)
+        self.assertEqual(ip["package"], "Sales_EU")
+
+    def test_invalid_standalone_objects_preserve_reports(self):
+        self.archive = self.root / "objects.json"
+        report = self.root / DNS_REPORT
+        report.write_bytes(b"previous")
+        for data, message in (("[", "Invalid JSON"), ("{}", "array of objects"), ("[{}, 1]", "Entry 2")):
+            with self.subTest(data=data):
+                self.archive.write_text(data, encoding="utf-8")
+                result = self.export()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("objects.json", result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(report.read_bytes(), b"previous")
+                self.assertFalse((self.root / IP_REPORT).exists())
+
+    @unittest.skipUnless(os.environ.get("EXPORT_OBJECTS_EXE"), "set EXPORT_OBJECTS_EXE to test a build")
+    def test_relocated_executable(self):
+        self.write_export({"Sales EU": [
+            {"type": "host", "name": "dual", "ipv4-address": "0.0.0.0", "ipv6-address": "2001:db8::4"},
+            {"type": "host", "name": "public", "ipv4-address": "1.1.1.1"},
+            {"type": "dns-domain", "name": ".bücher.test", "is-sub-domain": False},
+            {"type": "application-site", "name": "site", "url-list": ["https://example.test/path"]},
+        ]})
+        source = self.export("--no-registry")
+        self.assertEqual(source.returncode, 0, source.stderr)
+        folder = self.root / "portable tools"
+        folder.mkdir()
+        exe = shutil.copy2(Path(os.environ["EXPORT_OBJECTS_EXE"]).resolve(), folder)
+        env = dict(os.environ, PYTHONPATH="", PYTHONHOME="", PATH="")
+        result = subprocess.run(
+            [exe, self.archive.name, "--output-dir", "exe reports", "--verbose", "--progress", "--no-registry"],
+            cwd=self.root, env=env, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Scanning objects", result.stderr)
+        self.assertIn(b"IANA_ONLY=2", result.stderr)
+        self.assertIn(b"NOT_REQUESTED=1", result.stderr)
+        self.assertNotIn(b"Registry lookups:", result.stderr)
+        for report in (DNS_REPORT, IP_REPORT, URL_REPORT):
+            self.assertEqual((self.root / "exe reports" / report).read_bytes(),
+                             (self.root / report).read_bytes())
+        (self.root / "objects.json").write_text('[{"type":"host","ipv4-address":"10.0.0.1"}]', encoding="utf-8")
+        direct = subprocess.run([exe, "objects.json", "--no-registry", "--dns-workers", "2"], cwd=self.root, env=env,
+                                capture_output=True, timeout=60)
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        [ip] = self.read_report(self.root / IP_REPORT, IP_HEADERS)
+        self.assertEqual((ip["address"], ip["package"]), ("10.0.0.1", ""))
+        missing = subprocess.run([exe, "missing.tar.gz"], cwd=self.root, env=env,
+                                 capture_output=True, timeout=60)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b"missing.tar.gz", missing.stderr)
+
+    def test_dns_workers_cli(self):
+        self.write_export({"Sample": []})
+        for value in ("0", "-1", "abc"):
+            result = self.export("--dns-workers", value)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--dns-workers", result.stderr)
+        for flags, expected in (((), 5), (("--dns-workers", "3"), 3)):
+            result = self.export("--resolve-dns", "--verbose", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"up to {expected} workers", result.stderr)
+
+    def test_feedback_flags_are_independent_and_leave_stdout_unchanged(self):
+        self.write_export({"Sample": [{"type": "host", "ipv4-address": "10.1.2.3"}]})
+        baseline = self.export()
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        self.assertEqual(baseline.stderr, "")
+        for flags in (("--verbose",), ("--progress",), ("--verbose", "--progress")):
+            with self.subTest(flags=flags):
+                result = self.export(*flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, baseline.stdout)
+                self.assertEqual("Scanning objects" in result.stderr, "--progress" in flags)
+                self.assertEqual("IANA_ONLY=1" in result.stderr, "--verbose" in flags)
+                self.assertNotIn("Registry lookups", result.stderr)
+
+    def test_progress_counts_distinct_lookups_and_verbose_counts_rows(self):
+        self.write_export({"Sample": [
+            {"type": "host", "uid": str(i), "ipv4-address": "1.1.1.1"} for i in range(2)
+        ] + [{"type": "dns-domain", "name": ".example.org", "is-sub-domain": False}]})
+        with patch.object(sys, "path", [str(EXPORTER.parent), *sys.path]):
+            export = runpy.run_path(str(EXPORTER))["export"]
+        with patch("dns.resolver.Resolver") as resolver, patch("show_package_rdap._lookup") as lookup, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            resolver.return_value.resolve.side_effect = dns.resolver.NXDOMAIN()
+            lookup.return_value = {"lookup_status": "ERROR"}
+            export(self.archive, self.root, resolve_dns=True, verbose=True, progress=True)
+            lookup.assert_called_once()
+            output = stderr.getvalue()
+            self.assertRegex(output, r"DNS lookups: 100%.*1/1")
+            self.assertRegex(output, r"Registry lookups: 100%.*1/1")
+            self.assertIn("NXDOMAIN=1", output)
+            self.assertIn("ERROR=2", output)
 
     def test_reports_preserve_provenance_and_csv_text(self):
         label = 'Serveur "été",\n備用'
@@ -146,11 +269,19 @@ class ExportObjectsCLITests(unittest.TestCase):
         self.write_export({"Sales EU": [{
             "uid": "suffix", "type": "dns-domain", "name": ".example.test", "is-sub-domain": True,
         }]})
-        result = self.export("--resolve-dns")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.object(sys, "path", [str(EXPORTER.parent), *sys.path]):
+            export = runpy.run_path(str(EXPORTER))["export"]
+        with patch("dns.resolver.Resolver") as factory, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            factory.return_value.resolve.side_effect = [
+                dns.exception.Timeout(), dns.resolver.NoAnswer(), [SimpleNamespace(address="192.0.2.7")],
+            ]
+            factory.return_value.nameservers = []
+            export(self.archive, self.root, resolve_dns=True, progress=True, verbose=True)
+            self.assertIn("DNS timeout retries", stderr.getvalue())
+            self.assertIn("DNS retries: 1 resolved, 0 still timed out", stderr.getvalue())
         [row] = self.read_report(self.root / DNS_REPORT, DNS_HEADERS)
         self.assertEqual((row["match_mode"], row["dns_status"], row["first_ip"]),
-                         ("suffix", "SKIPPED_SUFFIX", ""))
+                         ("suffix", "OK", "192.0.2.7"))
 
     def test_invalid_later_dictionary_preserves_all_outputs(self):
         self.write_export({"Good": [], "Broken": b"{"})
@@ -169,17 +300,62 @@ class ExportObjectsCLITests(unittest.TestCase):
                     else:
                         self.assertFalse(path.exists())
 
-    def test_unwritable_ip_report_restores_existing_dns_report(self):
+    def test_reports_are_published_before_registry_even_if_lookup_fails(self):
+        self.write_export({"Sample": [
+            {"type": "host", "ipv4-address": "1.1.1.1"},
+            {"type": "dns-domain", "name": ".example.org", "is-sub-domain": False},
+            {"type": "application-site", "url-list": ["https://example.org/path"]},
+        ]})
+        ip_path = self.root / IP_REPORT
+        ip_path.write_bytes(b"previous IPs")
+        published = []
+
+        def check_reports(rows, **kwargs):
+            self.assertEqual(published, [(DNS_REPORT, 1), (URL_REPORT, 1)])
+            self.assertEqual(self.read_report(self.root / DNS_REPORT, DNS_HEADERS)[0]["dns_name"], "example.org")
+            self.assertEqual(self.read_report(self.root / URL_REPORT, URL_HEADERS)[0]["hostname"], "example.org")
+            self.assertEqual(ip_path.read_bytes(), b"previous IPs")
+            raise RuntimeError("lookup interrupted")
+
+        with patch.object(sys, "path", [str(EXPORTER.parent), *sys.path]):
+            with patch("show_package_rdap.enrich_registry", side_effect=check_reports):
+                export = runpy.run_path(str(EXPORTER))["export"]
+                with self.assertRaisesRegex(RuntimeError, "lookup interrupted"):
+                    export(self.archive, self.root, on_report=lambda p, n: published.append((p.name, n)))
+        self.assertTrue((self.root / DNS_REPORT).exists())
+        self.assertTrue((self.root / URL_REPORT).exists())
+        self.assertEqual(ip_path.read_bytes(), b"previous IPs")
+        self.assertFalse((self.root / ".show-package-csv-stage").exists())
+
+    def test_no_registry_preserves_local_classification(self):
+        self.write_export({"Sample": [
+            {"type": "host", "ipv4-address": addr, "uid": addr}
+            for addr in ("1.1.1.1", "10.0.0.1", "invalid")
+        ]})
+        with patch.object(sys, "path", [str(EXPORTER.parent), *sys.path]):
+            with patch("show_package_rdap.enrich_registry") as registry:
+                export = runpy.run_path(str(EXPORTER))["export"]
+                export(self.archive, self.root, registry=False)
+                registry.assert_not_called()
+        rows = {r["address"]: r for r in self.read_report(self.root / IP_REPORT, IP_HEADERS)}
+        public = rows["1.1.1.1"]
+        self.assertEqual((public["lookup_ip"], public["lookup_status"]), ("1.1.1.1", "NOT_REQUESTED"))
+        self.assertFalse(any(public[key] for key in ("registry_cidrs", "owner", "asn")))
+        self.assertEqual(rows["10.0.0.1"]["lookup_status"], "IANA_ONLY")
+        self.assertEqual(rows["invalid"]["lookup_status"], "INVALID_ADDRESS")
+
+    def test_unwritable_ip_report_keeps_completed_reports(self):
         self.write_export({"Good": []})
         dns_path = self.root / DNS_REPORT
         dns_path.write_bytes(b"previous DNS report")
         (self.root / IP_REPORT).mkdir()
         result = self.export()
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(dns_path.read_bytes(), b"previous DNS report")
+        self.assertEqual(self.read_report(dns_path, DNS_HEADERS), [])
+        self.assertEqual(self.read_report(self.root / URL_REPORT, URL_HEADERS), [])
         self.assertFalse((self.root / ".show-package-csv-stage").exists())
 
-    def test_unwritable_url_report_rolls_back_replaced_and_new_reports(self):
+    def test_unwritable_url_report_keeps_completed_dns_and_leaves_ip_untouched(self):
         self.write_export({"Good": []})
         dns_path = self.root / DNS_REPORT
         ip_path = self.root / IP_REPORT
@@ -191,7 +367,7 @@ class ExportObjectsCLITests(unittest.TestCase):
                     ip_path.write_bytes(b"previous IPs")
                 result = self.export()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(dns_path.read_bytes(), b"previous DNS")
+                self.assertEqual(self.read_report(dns_path, DNS_HEADERS), [])
                 if existing_ip:
                     self.assertEqual(ip_path.read_bytes(), b"previous IPs")
                 else:
@@ -231,7 +407,7 @@ class ExportObjectsCLITests(unittest.TestCase):
             resolve.side_effect = [
                 dns.resolver.NoAnswer(), [SimpleNamespace(address="2001:db8::5")], dns.resolver.NXDOMAIN(),
             ]
-            self.assertEqual(export(self.archive, self.root, resolve_dns=True), (1, 0, 5))
+            self.assertEqual(export(self.archive, self.root, resolve_dns=True, dns_workers=1), (1, 0, 5))
             self.assertEqual(resolve.call_args_list, [
                 call("api.wise-sandbox.com.", "A", search=False, lifetime=5.0),
                 call("api.wise-sandbox.com.", "AAAA", search=False, lifetime=5.0),

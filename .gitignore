@@ -21,3 +21,5 @@ target/
 # Python add-on
 __pycache__/
 .venv/
+/build/
+/dist/

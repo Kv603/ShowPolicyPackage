@@ -159,7 +159,17 @@ def _object_entries(records, member):
 
 
 def iter_package_objects(archive_path):
-    """Yield (original package name, object dict), inheriting a missing domain from the index."""
+    """Yield (package name, object) from an archive or a standalone object dictionary."""
+    path = Path(archive_path)
+    if path.suffix.lower() == ".json":
+        # Standalone dictionaries have no index. Keep any filename prefix verbatim.
+        suffix = "_objects"
+        package = path.stem[:-len(suffix)] if path.stem.lower().endswith(suffix) else ""
+        records = _read_json(lambda member: member.open("rb"), path)
+        for obj in _object_entries(records, path):
+            yield package, obj
+        return
+
     with _open_package(archive_path) as (open_member, members, index, selections):
         domain = index.get("domain")
         if isinstance(domain, str) and domain:

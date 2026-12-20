@@ -1,8 +1,10 @@
 import ipaddress
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from scripts.show_package_ip import build_ip_rows
+from scripts.show_package_ip import build_ip_rows, compile_assignments
 
 
 def network(subnet, prefix):
@@ -13,6 +15,31 @@ def network(subnet, prefix):
 def host(address):
     version = ipaddress.ip_address(address).version
     return {"type": "host", f"ipv{version}-address": address}
+
+
+class AssignmentCompilerTests(unittest.TestCase):
+    def test_missing_or_invalid_registry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "assignments.csv"
+            with self.assertRaises(FileNotFoundError):
+                compile_assignments(path)
+            header = "prefix,lookup_eligible,assignment\n"
+            for data in ("wrong header", header, header + "bad,no,Example",
+                         header + "10.0.0.0/8,maybe,Example",
+                         header + "10.0.0.0/8,no,Private\n10.0.0.0/8,yes,Other"):
+                with self.subTest(data=data):
+                    path.write_text(data, encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "assignments.csv"):
+                        compile_assignments(path)
+
+    def test_unnamed_allocation_overrides_broader_assignment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "assignments.csv"
+            path.write_text("prefix,lookup_eligible,assignment\n10.0.0.0/8,no,Private\n"
+                            "::/0,no,Reserved\n2001:200::/23,yes,\n", encoding="utf-8")
+            tables = compile_assignments(path)
+            self.assertIn((int(ipaddress.ip_address("2001:200::")), True, ""), tables[6])
+            self.assertIn((int(ipaddress.ip_address("2001:400::")), False, "Reserved"), tables[6])
 
 
 class IpReportTests(unittest.TestCase):
