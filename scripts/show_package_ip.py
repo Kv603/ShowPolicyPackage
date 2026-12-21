@@ -2,6 +2,7 @@
 
 import csv
 import re
+import sys
 from bisect import bisect_right
 from functools import lru_cache
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
@@ -108,21 +109,11 @@ def _name_comments(obj):
     return comments
 
 
-@lru_cache(maxsize=2)
-def _assignment_spans(version):
+def _assignment_spans(rules):
     """Split the registry into spans where the most specific assignment is constant."""
     starts = {0}
-    rules = []
-    with Path(__file__).with_name("iana_address_assignments.csv").open(
-        encoding="utf-8", newline=""
-    ) as registry:
-        for row in csv.DictReader(registry):
-            prefix = ip_network(row["prefix"])
-            if prefix.version != version:
-                continue
-            first, last = int(prefix.network_address), int(prefix.broadcast_address)
-            starts.update((first, last + 1))
-            rules.append((prefix.prefixlen, first, last, row["lookup_eligible"] == "yes", row["assignment"]))
+    for _, first, last, _, _ in rules:
+        starts.update((first, last + 1))
 
     rules.sort(reverse=True)  # More specific prefixes override broader allocations.
     spans = []
@@ -133,12 +124,48 @@ def _assignment_spans(version):
                 eligible, name = is_public, assignment
                 break
         spans.append((start, eligible, name))
-    return spans
+    return tuple(spans)
+
+
+def compile_assignments(path):
+    """Read the registry once for a source run or a PyInstaller build."""
+    rules = {4: [], 6: []}
+    seen = set()
+    with path.open(encoding="utf-8", newline="") as registry:
+        reader = csv.reader(registry, strict=True)
+        try:
+            if next(reader, None) != ["prefix", "lookup_eligible", "assignment"]:
+                raise ValueError("expected prefix,lookup_eligible,assignment header")
+            for cidr, eligible, name in reader:
+                prefix = ip_network(cidr)
+                if prefix in seen:
+                    raise ValueError(f"duplicate prefix {cidr}")
+                seen.add(prefix)
+                # Public IPv6 allocations can intentionally have no designation.
+                if eligible not in ("yes", "no"):
+                    raise ValueError("expected yes or no for lookup_eligible")
+                rules[prefix.version].append((
+                    prefix.prefixlen, int(prefix.network_address), int(prefix.broadcast_address),
+                    eligible == "yes", name,
+                ))
+            if not all(rules.values()):
+                raise ValueError("expected both IPv4 and IPv6 assignments")
+        except (ValueError, csv.Error) as exc:
+            raise RuntimeError(f"{path}:{reader.line_num}: {exc}") from exc
+    return {version: _assignment_spans(entries) for version, entries in rules.items()}
+
+
+@lru_cache(maxsize=1)
+def _assignment_tables():
+    if getattr(sys, "frozen", False):
+        from _show_package_iana import TABLES
+        return TABLES
+    return compile_assignments(Path(__file__).with_name("iana_address_assignments.csv"))
 
 
 def _classify(first_address, last_address):
     first, last = int(first_address), int(last_address)
-    spans = _assignment_spans(first_address.version)
+    spans = _assignment_tables()[first_address.version]
     index = bisect_right(spans, first, key=itemgetter(0)) - 1
     lookup_ip = ""
     includes_reserved = False

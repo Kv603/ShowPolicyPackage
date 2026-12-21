@@ -176,7 +176,7 @@ def _lookup(address, services, ipwhois):
         return _fields(status="ERROR")
 
 
-def enrich_registry(rows):
+def enrich_registry(rows, *, track=iter):
     """Enrich matching rows in place, looking up unique IPs in shuffled order."""
     rows_by_ip = {}
     for row in rows:
@@ -193,7 +193,7 @@ def enrich_registry(rows):
         raise RuntimeError("Registry lookups require ipwhois. Install the inventory requirements.") from exc
 
     services = lru_cache(maxsize=2)(_bootstrap_services)
-    for ip in addresses:
+    for ip in track(addresses):
         result = _lookup(ipaddress.ip_address(ip), services, ipwhois)
         for row in rows_by_ip[ip]:
             row.update(result)

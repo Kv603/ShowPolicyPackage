@@ -62,14 +62,25 @@ A rule with `Any / Any / HTTPS` is omitted because only two fields contain `Any`
 
 ## Export DNS domains, IP objects, and application-site URLs to CSV
 
-With Python 3.10 or later, run the following from the repository root. The archive can be processed on a workstation with access to the registries. No management server login is required.
+With Python 3.10 or later, install the dependencies from the repository root and choose either an archive or a standalone object dictionary. No management server login is required.
 
 ```sh
 python -m pip install -r scripts/requirements.txt
 python scripts/export_objects.py show_package.tar.gz --output-dir reports
+python scripts/export_objects.py "C:\Exports\objects.json" --output-dir reports --no-registry
 ```
 
-Add `--resolve-dns` to query exact DNS names and application-site hostnames through the workstation's configured resolver. The output directory defaults to the current directory. Each run writes three UTF-8 CSVs with headers, including empty reports. Every row identifies its source by `package`, `domain`, `uid`, `name`, and `object_type`. Objects used in multiple packages appear in each package. The exporter validates values on every run and writes findings in `comment`.
+For a standalone `.json` file, supply the Show Package array of objects directly. The exporter reads only that file and needs no `index.json`. A filename such as `Sales_EU_objects.json` supplies `Sales_EU` for the `package` column. For plain `objects.json` or any filename without the `_objects` suffix, that column is blank. Missing object domains remain blank. Use the archive to retain original package names and inherited domains.
+
+Add `--resolve-dns` to query exact domains, suffix domains, and application-site hostnames through the workstation's configured resolver. The output directory defaults to the current directory. Each run writes three UTF-8 CSVs with headers, including empty reports. Every row identifies its source by `package`, `domain`, `uid`, `name`, and `object_type`. Objects used in multiple packages appear in each package. The exporter validates values on every run and writes findings in `comment`.
+
+With `--resolve-dns`, the exporter resolves up to 5 distinct hostnames concurrently. Use `--dns-workers 10` to increase the limit or `--dns-workers 1` for sequential lookups. The same limit applies to timeout retries. CSV rows retain their input order. Registry lookups remain sequential.
+
+Use `--no-registry` to skip all online IP registry lookups. Local IANA classification still runs. Eligible rows retain `lookup_ip` and show `lookup_status=NOT_REQUESTED` with empty registry CIDRs, owner, and ASN. Reserved and invalid rows keep their usual statuses. DNS resolution is independent. For a fully offline export, use `--no-registry` without `--resolve-dns`.
+
+After the shared DNS step, the exporter closes and publishes `fqdn_objects.csv` and then `application_site_urls.csv` before starting registry lookups. It publishes `ip_network_objects.csv` last. Each completed report replaces its previous file independently. If a later step fails, completed reports remain available and unfinished reports may still contain data from a previous run.
+
+Use `--verbose` for export stages, row counts, and lookup status summaries. Use `--progress` for a running object count and progress bars for distinct DNS names and registry IPs when lookups are needed. Both options write to stderr and can be combined. The exporter prints each report path and row count to stdout as soon as the file is ready.
 
 | Report | Contents |
 | --- | --- |
@@ -85,13 +96,74 @@ Add `--resolve-dns` to query exact DNS names and application-site hostnames thro
 
 **Application-site URLs.** For a list entry such as `\/api.wise-sandbox\.com` or `https://api.wise-sandbox.com:8443/v1`, the DNS query uses only `api.wise-sandbox.com`. A path pattern on an otherwise literal host can still be resolved. Wildcards and alternatives in the host produce `SKIPPED_PATTERN`. An IP literal produces `IP_LITERAL`. Malformed entries retain their position and a diagnostic. An empty or absent list contributes zero rows.
 
-**DNS results.** With resolution enabled, the exporter queries the absolute hostname and takes the first A answer, falling back to AAAA. For DNS domain objects it removes Check Point's leading dot. Both reports share lookup results for repeated hostnames. `NXDOMAIN` indicates that the name does not exist. `NODATA` indicates that the resolver returned no address records. Timeouts and resolver errors have separate statuses. Suffix and unknown DNS match modes are marked as skipped. With resolution disabled, eligible names say `NOT_REQUESTED`.
+**DNS results.** With resolution enabled, the exporter removes Check Point's leading dot and queries the absolute name for A records, falling back to AAAA. It follows CNAMEs for up to 16 hops. Cycles and excessive chains produce `CNAME_LOOP`. Exact domains and URL hosts share address lookups with suffix domains. An address gives `OK` and populates `first_ip`. For ordinary lookups, `NXDOMAIN` indicates a missing name and `NODATA` indicates no address records. Unknown match modes remain skipped. With resolution disabled, eligible names say `NOT_REQUESTED`.
+
+If a suffix domain has no address, the exporter also queries its base name for `ANY` records. It follows relevant aliases and prefers IPv4. Only suffix rows use this fallback. A reply with relevant records but no usable address gives `NO_ADDRESS`. Empty or refused replies give `SKIPPED_SUFFIX`. DNS servers may limit ANY responses. The exporter does not enumerate subdomains.
+
+After the first pass, the exporter retries timed-out names once with a 15-second query limit instead of 5 seconds. Persistent timeouts remain `TIMEOUT`. Both DNS-dependent reports wait for this pass. Use `--progress` to see a separate retry bar and `--verbose` for retry totals.
 
 **Registration results.** A wholly non-public object has `reserved=yes`, an IANA designation such as `Private-Use` in `owner`, and `lookup_status=IANA_ONLY`. Public addresses and globally reachable special assignments are eligible for registry lookup. A subnet or range containing both public and reserved space has `reserved=mixed`. The exporter selects the lowest eligible IP in the configured subnet or range, shuffles the unique addresses, and queries them sequentially with bounded retries. The registry CIDRs, registrant, and ASN describe the address in `lookup_ip`. A large object can span other registrations. Multiple registry CIDRs are space-separated.
 
 `lookup_status` is `OK` for a complete registry response or `PARTIAL` when some fields were available. `RATE_LIMITED` and `ERROR` record unsuccessful lookups. Malformed address or mask fields produce an `INVALID_ADDRESS` row. Unavailable fields are empty. The exporter uses `ipwhois` for registry enrichment and can query the authoritative RDAP service when ASN discovery fails or the library declines an eligible special assignment.
 
 **IANA data.** The bundled prefix table is a snapshot retrieved on 2026-11-30. Within special-purpose space, the most specific designation wins. Only entries explicitly marked globally reachable are eligible, so conditional transition prefixes such as Teredo use their local designation. The table also covers multicast and IPv6 space reserved for future allocation. [IPv4 special-purpose registry](https://www.iana.org/assignments/iana-ipv4-special-registry/) · [IPv6 special-purpose registry](https://www.iana.org/assignments/iana-ipv6-special-registry/) · [IPv4 address space](https://www.iana.org/assignments/ipv4-address-space/) · [IPv6 address space](https://www.iana.org/assignments/ipv6-address-space/) · [IPv6 global unicast allocations](https://www.iana.org/assignments/ipv6-unicast-address-assignments/)
+
+### Build a standalone Windows object exporter
+
+From the repository root on Windows, use Python 3.10 or later in a virtual environment and run
+
+```powershell
+python -m pip install -r scripts/requirements-build.txt
+python -m PyInstaller --clean --noconfirm export_objects.spec
+```
+
+Copy only `dist\export_objects.exe` to the destination Windows computer. It needs neither Python nor a separate CSV. Example PowerShell commands include
+
+```powershell
+.\export_objects.exe show_package.tar.gz --output-dir reports --no-registry
+.\export_objects.exe "C:\Exports\objects.json" --output-dir reports --no-registry
+.\export_objects.exe show_package.tar.gz --output-dir reports --resolve-dns --dns-workers 10 --verbose --progress
+```
+
+Relative paths use the current working directory. Registry enrichment for eligible addresses and optional DNS resolution still require network access.
+
+The spec compiles `scripts/iana_address_assignments.csv` into IPv4 and IPv6 lookup tables during each build. Rebuild and redistribute the executable after updating the CSV. Running the Python script directly reads the current CSV on each new run.
+
+## Validate domains from text or exporter CSV files
+
+Install `scripts/requirements.txt` and supply one name per line or a CSV with a `dns_name` or `hostname` column. Omit the filename to read either format from stdin. Blank entries and IP addresses are skipped.
+
+```powershell
+python scripts/validate_domains.py names.txt
+Get-Content reports/application_site_urls.csv | python scripts/validate_domains.py
+python scripts/validate_domains.py reports/fqdn_objects.csv --progress --verbose -o failures.csv
+```
+
+The script writes one headerless CSV row per distinct failed hostname in input order. Each row contains the cleaned hostname, registrable domain and reasons separated by `|`. Successful names produce no rows. Use `-o` or `--output_file` to replace a file instead of printing to stdout. Progress and verbose diagnostics go to stderr.
+
+The validator checks the local [IANA TLD snapshot](https://data.iana.org/TLD/tlds-alpha-by-domain.txt) first. Refresh `scripts/iana_tlds.txt` from this source when delegations change. It uses the public suffix rules bundled with `tldextract` to check each registrable domain once. For example, `mail.example.co.uk` and `www.example.co.uk` both use `example.co.uk`. An invalid TLD yields a row such as `www.example.com_fake,example.com_fake,INVALID_TLD` without a network request.
+
+The script sends registrable domains to DNS and the registration services listed in [IANA's RDAP directory](https://data.iana.org/rdap/dns.json), with a [DENIC fallback](https://www.denic.de/en/services/whois-service/rdap-service/) for `.de`. A missing NS record alone is acceptable. Only an exact match to the parking nameservers of [Sedo](https://sedo.com/us/park-domains/) or [Afternic](https://www.afternic.com/domain-parking) produces `PARKED`. No websites are visited. A passing result does not verify individual subdomains. Timeouts, rate limits and unsupported or unavailable services appear separately from `UNREGISTERED` and `NXDOMAIN`.
+
+When IANA has no RDAP entry, the validator uses direct RDAP lookups for `.ch`, `.co`, `.de`, `.io`, `.me`, `.sh`, `.us` and `.ws`. For `.eu` and `.ug` it uses plaintext WHOIS on TCP port 43 at `whois.eu` and `whois.co.ug`, respectively. A blocked WHOIS connection produces an inconclusive result. A Ugandan registry policy rejection produces `REGISTRY_POLICY`.
+
+The validator shuffles domains within each registry and alternates between servers when possible. It spaces checks to the same server at least one second apart. After an HTTP 429 it skips further registration requests to that server for this run and reports `REGISTRY_RATE_LIMITED`. DNS checks continue. Verbose messages follow lookup order. Failure rows are buffered until all checks finish and written in first-seen hostname order to stdout or the output file.
+
+### Build a standalone Windows domain validator
+
+Run these commands from the repository root on Windows with Python 3.10 or later.
+
+```powershell
+python -m pip install -r scripts/requirements-build.txt
+python -m PyInstaller --noconfirm validate_domains.spec
+```
+
+Copy only `dist\validate_domains.exe` to a compatible Windows computer. The executable includes Python, the IANA TLD list and the Public Suffix List snapshot from `tldextract`. Registration and DNS checks still need network access. Rebuild after updating either list.
+
+```powershell
+.\validate_domains.exe fqdn_objects.csv --progress -o failures.csv
+Get-Content names.txt | .\validate_domains.exe
+```
 
 ## Usage Syntax
 
