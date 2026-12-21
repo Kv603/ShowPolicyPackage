@@ -129,6 +129,42 @@ Relative paths use the current working directory. Registry enrichment for eligib
 
 The spec compiles `scripts/iana_address_assignments.csv` into IPv4 and IPv6 lookup tables during each build. Rebuild and redistribute the executable after updating the CSV. Running the Python script directly reads the current CSV on each new run.
 
+## Validate domains from text or exporter CSV files
+
+Install `scripts/requirements.txt` and supply one name per line or a CSV with a `dns_name` or `hostname` column. Omit the filename to read either format from stdin. Blank entries and IP addresses are skipped.
+
+```powershell
+python scripts/validate_domains.py names.txt
+Get-Content reports/application_site_urls.csv | python scripts/validate_domains.py
+python scripts/validate_domains.py reports/fqdn_objects.csv --progress --verbose -o failures.csv
+```
+
+The script writes one headerless CSV row per distinct failed hostname in input order. Each row contains the cleaned hostname, registrable domain and reasons separated by `|`. Successful names produce no rows. Use `-o` or `--output_file` to replace a file instead of printing to stdout. Progress and verbose diagnostics go to stderr.
+
+The validator checks the local [IANA TLD snapshot](https://data.iana.org/TLD/tlds-alpha-by-domain.txt) first. Refresh `scripts/iana_tlds.txt` from this source when delegations change. It uses the public suffix rules bundled with `tldextract` to check each registrable domain once. For example, `mail.example.co.uk` and `www.example.co.uk` both use `example.co.uk`. An invalid TLD yields a row such as `www.example.com_fake,example.com_fake,INVALID_TLD` without a network request.
+
+The script sends registrable domains to DNS and the registration services listed in [IANA's RDAP directory](https://data.iana.org/rdap/dns.json), with a [DENIC fallback](https://www.denic.de/en/services/whois-service/rdap-service/) for `.de`. A missing NS record alone is acceptable. Only an exact match to the parking nameservers of [Sedo](https://sedo.com/us/park-domains/) or [Afternic](https://www.afternic.com/domain-parking) produces `PARKED`. No websites are visited. A passing result does not verify individual subdomains. Timeouts, rate limits and unsupported or unavailable services appear separately from `UNREGISTERED` and `NXDOMAIN`.
+
+When IANA has no RDAP entry, the validator uses direct RDAP lookups for `.ch`, `.co`, `.de`, `.io`, `.me`, `.sh`, `.us` and `.ws`. For `.eu` and `.ug` it uses plaintext WHOIS on TCP port 43 at `whois.eu` and `whois.co.ug`, respectively. A blocked WHOIS connection produces an inconclusive result. A Ugandan registry policy rejection produces `REGISTRY_POLICY`.
+
+The validator shuffles domains within each registry and alternates between servers when possible. It spaces checks to the same server at least one second apart. After an HTTP 429 it skips further registration requests to that server for this run and reports `REGISTRY_RATE_LIMITED`. DNS checks continue. Verbose messages follow lookup order. Failure rows are buffered until all checks finish and written in first-seen hostname order to stdout or the output file.
+
+### Build a standalone Windows domain validator
+
+Run these commands from the repository root on Windows with Python 3.10 or later.
+
+```powershell
+python -m pip install -r scripts/requirements-build.txt
+python -m PyInstaller --noconfirm validate_domains.spec
+```
+
+Copy only `dist\validate_domains.exe` to a compatible Windows computer. The executable includes Python, the IANA TLD list and the Public Suffix List snapshot from `tldextract`. Registration and DNS checks still need network access. Rebuild after updating either list.
+
+```powershell
+.\validate_domains.exe fqdn_objects.csv --progress -o failures.csv
+Get-Content names.txt | .\validate_domains.exe
+```
+
 ## Usage Syntax
 
 To use the tool you have to obtain `web_api_show_package-jar-with-dependencies.jar` artifact by downloading it from the **Releases** tab or by building it from the sources (see **Build Instructions** below).
